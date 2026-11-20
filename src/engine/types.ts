@@ -142,35 +142,22 @@ export interface FastExtractorOptions {
   worker?: Worker;
 
   // ─── Detection tuning ───
-  /** Edge detection sensitivity (10-100). Default: 30 */
-  edgeThreshold?: number;
-  /** Minimum number of changed grid blocks to trigger a new slide (1-64). Default: 12 */
-  blockThreshold?: number;
+  /**
+   * Slide change sensitivity (1–100). Default: 50.
+   * Lower values only capture major full-slide switches; higher values capture
+   * smaller incremental additions (bullet points, equations, handwriting).
+   */
+  sensitivity?: number;
   /** Minimum seconds between slides. Default: 3 */
   minSlideDuration?: number;
-  /** Density percentage threshold for block comparison. Default: 5 */
-  densityThresholdPct?: number;
-  /** Perceptual hash hamming distance for duplicate detection. Default: 10 */
-  dhashDuplicateThreshold?: number;
-  /** 
-   * If true, enables the "Stability Gate" which buffers frames during a transition
-   * and only emits them once the video has stopped moving (driftBlocks drops).
-   * Greatly reduces mid-transition garbage frames.
+  /**
+   * If true (sequential mode only), waits for transitions/animations to settle
+   * before capturing a frame to avoid blurry mid-transition slides.
    * @default true
    */
   useDeferredEmit?: boolean;
   /** 64-bit bitmask: bit (row*8 + col) = 1 skips that 8×8 grid block. Default: 0n (no masking). */
   ignoreMask?: bigint;
-
-  // ─── Advanced Drift Detection ───
-  /** Cumulative drift must reach blockThreshold * this multiplier to emit a slow-transition slide. Default: 2 */
-  cumulativeDriftMultiplier?: number;
-  /** Seconds of stability required before emitting on drift. Default: 2 */
-  cumulativeSettledSeconds?: number;
-  /** Reset drift accumulator after this many seconds if no trigger. Default: 30 */
-  noiseResetSeconds?: number;
-  /** Reset drift only if mainChanges < blockThreshold * this ratio. Default: 0.25 */
-  noiseMainRatio?: number;
 
   // ─── Output selection ───
   /** Extract audio from the video. Default: true */
@@ -223,20 +210,12 @@ export interface ExtractorCallbacks {
 export interface SlideExtractorOptions {
   mode: 'sequential' | 'turbo';
   sampleFps: number;
-  edgeThreshold: number;
-  blockThreshold: number;
-  densityThresholdPct: number;
+  /** Slide change sensitivity (1–100). Default: 50 */
+  sensitivity: number;
   minSlideDuration: number;
-  dhashDuplicateThreshold: number;
-  // Three-pointer drift detection
-  cumulativeDriftMultiplier: number;    // cumulative drift must reach blockThreshold * this
-  cumulativeSettledSeconds: number;     // seconds of stability before emitting on drift
-  noiseResetSeconds: number;            // reset drift after this many seconds if no trigger
-  noiseMainRatio: number;               // reset only if mainChanges < blockThreshold * this (0-1)
-  // Region-of-interest masking
-  ignoreMask: bigint;                   // 64-bit bitmask: bit (row*8+col)=1 skips that grid block
-  
-  // Transition Filter (Stability Gate)
+  /** 64-bit bitmask: bit (row*8+col)=1 skips that 8×8 grid block */
+  ignoreMask: bigint;
+  /** Wait for transitions to settle before emitting (sequential mode only) */
   useDeferredEmit: boolean;
 
   /** Encoded image quality (0.01 - 1.0). Default: 0.8 */
@@ -248,7 +227,7 @@ export interface SlideExtractorOptions {
 
   onProgress: (percent: number, message: string, metrics?: ExtractionMetrics) => void;
   /** @param timestamp - exact timestamp (seconds) of the frame that triggered the slide */
-  onSlide: (blob: Blob, timestamp: number) => void;
+  onSlide: (blob: Blob, timestamp: number) => void | Promise<void>;
 }
 
 export interface ExtractionMetrics {
@@ -266,30 +245,23 @@ export interface ExtractionMetrics {
 }
 
 export const DEFAULT_OPTIONS: SlideExtractorOptions = {
-  mode: 'turbo', sampleFps: 1,
-  edgeThreshold: 30, blockThreshold: 12, densityThresholdPct: 5,
-  minSlideDuration: 3, dhashDuplicateThreshold: 4,
-  // Three-pointer defaults
-  cumulativeDriftMultiplier: 2,
-  cumulativeSettledSeconds: 2,
-  noiseResetSeconds: 30,
-  noiseMainRatio: 0.25,
-  // Grid masking: 0n = compare all 64 blocks (no masking)
+  mode: 'turbo',
+  sampleFps: 1,
+  sensitivity: 50,
+  minSlideDuration: 3,
   ignoreMask: 0n,
   useDeferredEmit: true,
-  onProgress: () => {}, onSlide: () => {},
+  onProgress: () => {},
+  onSlide: () => {},
 };
 
 export interface WasmModule {
   init_arena: () => void;
-  get_buffer_a_ptr: () => number;
-  get_buffer_b_ptr: () => number;
-  get_buffer_prev_ptr: () => number;
   get_rgba_buffer_ptr: () => number;
   shift_current_to_prev: () => void;
-  copy_rgba_to_gray: (is_target_b: boolean) => void;
-  compare_frames: (edge: number, density: number, mask: bigint) => number;
-  compare_prev_current: (edge: number, density: number, mask: bigint) => number;
-  compute_dhash: (is_buffer_b: boolean) => bigint;
+  copy_rgba_to_gray: () => void;
+  commit_baseline: () => void;
+  compare_baseline_current: (mask: bigint) => number;
+  compare_prev_current: (mask: bigint) => number;
   memory: WebAssembly.Memory;
 }

@@ -1,74 +1,37 @@
 /* @ts-self-types="./wasm_extractor.d.ts" */
 
 /**
- * Compare Baseline (A) vs Current (B). mask=0 to compare all blocks.
- * Caches B's edge map — subsequent calls with the same B skip recomputation.
- * @param {number} edge_threshold
- * @param {number} density_num
+ * Commit current grayscale frame as the new baseline (raw_b → raw_a).
+ */
+export function commit_baseline() {
+    wasm.commit_baseline();
+}
+
+/**
+ * Structural dissimilarity between Baseline (raw_a) and Current (raw_b) in [0.0, 1.0].
  * @param {bigint} mask
  * @returns {number}
  */
-export function compare_frames(edge_threshold, density_num, mask) {
-    const ret = wasm.compare_frames(edge_threshold, density_num, mask);
-    return ret >>> 0;
+export function compare_baseline_current(mask) {
+    const ret = wasm.compare_baseline_current(mask);
+    return ret;
 }
 
 /**
- * Consecutive frame drift: edge-density comparison of Prev vs B.
- * Same algorithm as compare_frames but uses raw_prev instead of raw_a.
- * Returns count of grid blocks that changed (0-64).
- * Reuses B's cached edge map from compare_frames if available.
- * @param {number} edge_threshold
- * @param {number} density_num
+ * Structural dissimilarity between Previous (raw_prev) and Current (raw_b) in [0.0, 1.0].
  * @param {bigint} mask
  * @returns {number}
  */
-export function compare_prev_current(edge_threshold, density_num, mask) {
-    const ret = wasm.compare_prev_current(edge_threshold, density_num, mask);
-    return ret >>> 0;
+export function compare_prev_current(mask) {
+    const ret = wasm.compare_prev_current(mask);
+    return ret;
 }
 
 /**
- * @param {boolean} is_buffer_b
- * @returns {bigint}
+ * Convert RGBA staging buffer into grayscale in current buffer (raw_b).
  */
-export function compute_dhash(is_buffer_b) {
-    const ret = wasm.compute_dhash(is_buffer_b);
-    return BigInt.asUintN(64, ret);
-}
-
-/**
- * Hardware-accelerated grayscale conversion in Rust.
- * Uses zipped iterators so LLVM can prove slice bounds at compile time,
- * eliminating all per-pixel bounds checks and enabling SIMD auto-vectorization.
- * @param {boolean} is_target_b
- */
-export function copy_rgba_to_gray(is_target_b) {
-    wasm.copy_rgba_to_gray(is_target_b);
-}
-
-/**
- * @returns {number}
- */
-export function get_buffer_a_ptr() {
-    const ret = wasm.get_buffer_a_ptr();
-    return ret >>> 0;
-}
-
-/**
- * @returns {number}
- */
-export function get_buffer_b_ptr() {
-    const ret = wasm.get_buffer_b_ptr();
-    return ret >>> 0;
-}
-
-/**
- * @returns {number}
- */
-export function get_buffer_prev_ptr() {
-    const ret = wasm.get_buffer_prev_ptr();
-    return ret >>> 0;
+export function copy_rgba_to_gray() {
+    wasm.copy_rgba_to_gray();
 }
 
 /**
@@ -84,7 +47,7 @@ export function init_arena() {
 }
 
 /**
- * Efficient rotation: Current becomes Previous
+ * Rotate current grayscale frame into previous buffer (raw_b → raw_prev).
  */
 export function shift_current_to_prev() {
     wasm.shift_current_to_prev();

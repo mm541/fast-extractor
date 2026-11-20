@@ -20,10 +20,10 @@
  * This class is the thin orchestrator that connects WebCodecs decoding to the
  * detection engine. The heavy lifting is delegated to:
  *
- *   core/WasmBridge.ts    — WASM memory interactions (pixel ingestion, comparison)
- *   core/SlideDetector.ts — Detection state machine (three-pointer, stability gate)
- *   core/ImageRenderer.ts — Canvas capture & WebP/JPEG encoding
- *   core/types.ts         — Shared types, interfaces, default config
+ *   video/WasmBridge.ts    — WASM memory interactions (pixel ingestion, Tiled DSSIM)
+ *   video/SlideDetector.ts — 2-state Stable/Settling detection state machine
+ *   video/ImageRenderer.ts — Canvas capture & WebP/JPEG encoding
+ *   types.ts               — Shared types, interfaces, default config
  *
  * ⚠️ CRITICAL: VIDEOFRAME LIFETIME
  *   VideoFrame objects hold GPU-backed textures (~1-4MB each).
@@ -33,26 +33,13 @@
  *   ALWAYS ensure frame.close() is called even on error paths.
  *
  * CONFIGURATION REFERENCE:
- *   edgeThreshold (10-100, default 30)
- *     Per-pixel luminance difference required to count as "changed".
- *     Lower = more sensitive to subtle changes. Higher = more noise-tolerant.
- *
- *   blockThreshold (0-64, default 12)
- *     Number of 8×8 grid blocks that must change to trigger a new slide.
- *     Each qualifying block contributes exactly 1. Integer range: 0-64.
- *
- *   densityThresholdPct (1-50, default 5)
- *     Percentage of pixels within a single block that must differ.
- *     5% = at least 5% of the block's pixels must have changed.
+ *   sensitivity (1-100, default 50)
+ *     Slide change sensitivity mapped exponentially to a Tiled DSSIM threshold.
+ *     Lower = full-slide transitions only. Higher = incremental bullets/writing.
  *
  *   minSlideDuration (1-30s, default 3)
  *     Minimum seconds between two slide emissions.
  *     Prevents rapid-fire emissions during animations.
- *
- *   dhashDuplicateThreshold (0-20, default 4)
- *     Hamming distance for dHash comparison (64-bit perceptual hash).
- *     Two slides with distance ≤ this value are considered duplicates.
- *     0 = exact match only, 4 = tolerant of minor differences.
  *
  *   sampleFps (0.2-10, default 1) [sequential mode only]
  *     Frame sampling rate for sequential mode.

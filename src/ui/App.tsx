@@ -79,18 +79,9 @@ const App: React.FC = () => {
     
     const [config, setConfig] = useState({
         sampleFps: 1,
-        edgeThreshold: 30,
-        blockThreshold: 12,
-        densityThresholdPct: 5,
+        sensitivity: 50,
         minSlideDuration: 3,
-        dhashDuplicateThreshold: 4,
         useDeferredEmit: true,
-
-        // Drift detection
-        cumulativeDriftMultiplier: 2,
-        cumulativeSettledSeconds: 2,
-        noiseResetSeconds: 30,
-        noiseMainRatio: 0.25,
         imageQuality: 0.8,
         imageFormat: 'jpeg' as 'webp' | 'jpeg',
         exportResolution: 0,
@@ -661,18 +652,18 @@ const App: React.FC = () => {
                                     className="progress-bar-inner" 
                                     style={{ '--width': `${progress}%` } as React.CSSProperties}
                                 ></div>
-                                {audioManifest && (
-                    <div className="manifest-container" style={{ marginTop: '20px', padding: '15px', background: '#2c2c2c', borderRadius: '8px', border: '1px solid #444', textAlign: 'left' }}>
-                        <h4 style={{ margin: '0 0 10px 0', color: '#ffb300' }}>Audio Manifest (S3 Range Query Index)</h4>
-                        <details>
-                            <summary style={{ cursor: 'pointer', color: '#888' }}>View JSON</summary>
-                            <pre style={{ overflowX: 'auto', background: '#1e1e1e', padding: '10px', borderRadius: '4px', fontSize: '12px', color: '#a6e22e' }}>
-                                {JSON.stringify(audioManifest, null, 2)}
-                            </pre>
-                        </details>
-                    </div>
-                )}
-            </div>
+                            </div>
+                        )}
+                        {audioManifest && (
+                            <div className="manifest-container" style={{ marginTop: '20px', padding: '15px', background: '#2c2c2c', borderRadius: '8px', border: '1px solid #444', textAlign: 'left' }}>
+                                <h4 style={{ margin: '0 0 10px 0', color: '#ffb300' }}>Audio Manifest (S3 Range Query Index)</h4>
+                                <details>
+                                    <summary style={{ cursor: 'pointer', color: '#888' }}>View JSON</summary>
+                                    <pre style={{ overflowX: 'auto', background: '#1e1e1e', padding: '10px', borderRadius: '4px', fontSize: '12px', color: '#a6e22e' }}>
+                                        {JSON.stringify(audioManifest, null, 2)}
+                                    </pre>
+                                </details>
+                            </div>
                         )}
                     </div>
                 </div>

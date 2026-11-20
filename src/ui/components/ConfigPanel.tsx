@@ -45,7 +45,6 @@ const ConfigPanel: React.FC<ConfigPanelProps> = ({
     startExtraction,
     resetApp,
 }) => {
-    const [showAdvanced, setShowAdvanced] = useState(false);
     const [showMaskEditor, setShowMaskEditor] = useState(false);
 
     if (!file || isIngesting) {
@@ -147,12 +146,12 @@ const ConfigPanel: React.FC<ConfigPanelProps> = ({
                     </div>
                 )}
                 <div className="setting-item">
-                    <label>Edge Threshold: <strong>{config.edgeThreshold}</strong></label>
+                    <label>Sensitivity: <strong>{config.sensitivity}</strong></label>
                     <input 
-                        type="range" min="10" max="100" step="1" 
-                        value={config.edgeThreshold} onChange={e => setConfig({...config, edgeThreshold: Number(e.target.value)})} 
+                        type="range" min="1" max="100" step="1" 
+                        value={config.sensitivity} onChange={e => setConfig({...config, sensitivity: Number(e.target.value)})} 
                         disabled={isExtracting}
-                        aria-label="Edge detection threshold"
+                        aria-label="Slide change sensitivity (higher catches smaller edits)"
                     />
                 </div>
                 <div className="setting-item">
@@ -162,33 +161,6 @@ const ConfigPanel: React.FC<ConfigPanelProps> = ({
                         value={config.minSlideDuration} onChange={e => setConfig({...config, minSlideDuration: Number(e.target.value)})} 
                         disabled={isExtracting}
                         aria-label="Minimum duration between slides"
-                    />
-                </div>
-                <div className="setting-item">
-                    <label>Density Threshold: <strong>{config.densityThresholdPct}%</strong></label>
-                    <input 
-                        type="range" min="1" max="50" step="1" 
-                        value={config.densityThresholdPct} onChange={e => setConfig({...config, densityThresholdPct: Number(e.target.value)})} 
-                        disabled={isExtracting}
-                        aria-label="Density change percentage threshold"
-                    />
-                </div>
-                <div className="setting-item">
-                    <label>Block Threshold: <strong>{config.blockThreshold}</strong></label>
-                    <input 
-                        type="range" min="1" max="64" step="1" 
-                        value={config.blockThreshold} onChange={e => setConfig({...config, blockThreshold: Number(e.target.value)})} 
-                        disabled={isExtracting}
-                        aria-label="Number of changed blocks required"
-                    />
-                </div>
-                <div className="setting-item">
-                    <label>DHash Limit: <strong>{config.dhashDuplicateThreshold}</strong></label>
-                    <input 
-                        type="range" min="0" max="20" step="1" 
-                        value={config.dhashDuplicateThreshold} onChange={e => setConfig({...config, dhashDuplicateThreshold: Number(e.target.value)})} 
-                        disabled={isExtracting}
-                        aria-label="DHash duplicate threshold"
                     />
                 </div>
 
@@ -239,60 +211,11 @@ const ConfigPanel: React.FC<ConfigPanelProps> = ({
                         />
                         <div>
                             <strong style={{ color: 'var(--accent)', display: 'block', fontSize: '1rem', marginBottom: '4px' }}>Transition Filter (Deferred Emit)</strong>
-                            <span style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>Waits for slides to stop moving before emitting to prevent blurry mid-transition frames.</span>
+                            <span style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>Waits for slides to stop moving before emitting to prevent blurry mid-transition frames (Sequential mode).</span>
                         </div>
                     </label>
                 </div>
             </div>
-
-            <button 
-                className="btn-advanced-toggle"
-                onClick={() => setShowAdvanced(!showAdvanced)}
-                type="button"
-            >
-                {showAdvanced ? '▲ Hide' : '▼ Show'} Drift Detection Settings
-            </button>
-
-            {showAdvanced && (
-                <div className="settings-grid advanced-grid">
-                    <div className="setting-item">
-                        <label>Drift Multiplier: <strong>{config.cumulativeDriftMultiplier}×</strong></label>
-                        <input 
-                            type="range" min="1" max="5" step="0.5" 
-                            value={config.cumulativeDriftMultiplier} onChange={e => setConfig({...config, cumulativeDriftMultiplier: Number(e.target.value)})} 
-                            disabled={isExtracting}
-                            aria-label="Cumulative drift multiplier"
-                        />
-                    </div>
-                    <div className="setting-item">
-                        <label>Settled Time: <strong>{config.cumulativeSettledSeconds}s</strong></label>
-                        <input 
-                            type="range" min="1" max="10" step="1" 
-                            value={config.cumulativeSettledSeconds} onChange={e => setConfig({...config, cumulativeSettledSeconds: Number(e.target.value)})} 
-                            disabled={isExtracting}
-                            aria-label="Seconds of stability before drift emit"
-                        />
-                    </div>
-                    <div className="setting-item">
-                        <label>Noise Reset: <strong>{config.noiseResetSeconds}s</strong></label>
-                        <input 
-                            type="range" min="10" max="120" step="5" 
-                            value={config.noiseResetSeconds} onChange={e => setConfig({...config, noiseResetSeconds: Number(e.target.value)})} 
-                            disabled={isExtracting}
-                            aria-label="Noise reset time in seconds"
-                        />
-                    </div>
-                    <div className="setting-item">
-                        <label>Noise Ratio: <strong>{config.noiseMainRatio}</strong></label>
-                        <input 
-                            type="range" min="0.05" max="0.5" step="0.05" 
-                            value={config.noiseMainRatio} onChange={e => setConfig({...config, noiseMainRatio: Number(e.target.value)})} 
-                            disabled={isExtracting}
-                            aria-label="Noise main change ratio"
-                        />
-                    </div>
-                </div>
-            )}
             
             <div className="action-row" style={{ marginTop: '20px' }}>
                 {(!isExtracting && (slides.length > 0 || audioUrl)) ? (

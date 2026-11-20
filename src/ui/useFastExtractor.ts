@@ -47,8 +47,8 @@ export interface ExtractorProgress {
 }
 
 export interface UseFastExtractorReturn {
-  /** Start extraction from a File. Cancels any in-progress extraction first. */
-  extract: (file: File) => void;
+  /** Start extraction from a File or pre-ingested handle. Cancels any in-progress extraction first. */
+  extract: (file: File | IngestedFile) => void;
   /** Cancel the current extraction. Safe to call even if not extracting. */
   cancel: () => void;
   /** Whether extraction is currently in progress */
@@ -165,7 +165,8 @@ export function useFastExtractor(options?: FastExtractorOptions): UseFastExtract
             }
 
             case 'slide': {
-              const slideBlob = new Blob([value.imageBuffer], { type: 'image/webp' });
+              const mimeType = options?.imageFormat === 'webp' ? 'image/webp' : 'image/jpeg';
+              const slideBlob = new Blob([value.imageBuffer], { type: mimeType });
               const url = URL.createObjectURL(slideBlob);
               setSlides(prev => [...prev, {
                 url,

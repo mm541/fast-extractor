@@ -23,16 +23,9 @@ export type SlideIndexEntry = {
 
 export interface ExtractionConfig {
     sampleFps: number;
-    edgeThreshold: number;
-    blockThreshold: number;
-    densityThresholdPct: number;
+    sensitivity: number;
     minSlideDuration: number;
-    dhashDuplicateThreshold: number;
     useDeferredEmit: boolean;
-    cumulativeDriftMultiplier: number;
-    cumulativeSettledSeconds: number;
-    noiseResetSeconds: number;
-    noiseMainRatio: number;
     imageQuality: number;
     imageFormat: 'webp' | 'jpeg';
     exportResolution: number;

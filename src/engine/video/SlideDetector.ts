@@ -1,52 +1,46 @@
 /**
  * ============================================================================
- * core/SlideDetector.ts — Slide Detection State Machine
+ * video/SlideDetector.ts — Tiled DSSIM 2-State Slide Detector
  * ============================================================================
  *
- * The "brain" of the extraction engine. Implements the Three-Pointer
- * drift detection algorithm and the Stability Gate (deferred emit).
+ * Minimal, continuous slide detection state machine backed by Tiled DSSIM:
  *
- * DETECTION ARCHITECTURE: "Three-Pointer" Comparison
- *   We maintain three grayscale frame buffers in WASM linear memory:
+ *   STABLE:
+ *     Compare Baseline (last emitted slide) vs Current frame.
+ *     If score >= threshold (and minSlideDuration elapsed):
+ *       - Turbo mode (or useDeferredEmit=false): emit immediately.
+ *       - Sequential mode with useDeferredEmit: enter SETTLING, recording trigger ts.
  *
- *     Buffer A ("Baseline")  — the last EMITTED slide's frame
- *     Buffer Prev ("Previous") — the immediately preceding frame
- *     Buffer B ("Current")   — the frame being evaluated right now
+ *   SETTLING:
+ *     Compare Previous vs Current frame to detect when an animation/fade stops.
+ *     Once frame-to-frame motion <= threshold * 0.25 (or max settle timeout hits):
+ *       - Re-check Baseline vs Current >= threshold (handles consecutive dedup
+ *         and cancels transient popups that disappear back to the same slide).
+ *       - Emit the clean settled frame stamped with the original trigger timestamp.
+ *       - Commit Current as the new Baseline and return to STABLE.
  *
- *   On each frame:
- *     1. Shift: B → Prev (so we always have the previous frame)
- *     2. Capture: VideoFrame → RGBA → grayscale → B
- *     3. Compare A↔B (mainChanges): "how different is this from the baseline?"
- *     4. Compare Prev↔B (driftBlocks): "did anything change since last frame?"
- *
- *   EMIT CONDITIONS (all require minSlideDuration to have elapsed):
- *     Condition 1: mainChanges ≥ blockThreshold  (big instant change)
- *     Condition 2: cumulativeDrift ≥ blockThreshold × multiplier AND settled
- *                  (many small changes that accumulated, e.g., scrolling text)
- *
- *   NOISE SUPPRESSION:
- *     - Duplicate slides are suppressed via 64-bit dHash comparison
- *     - Cumulative drift resets after noiseResetSeconds without a trigger
- *
- * STABILITY GATE (Deferred Emit):
- *   When Condition 1 fires, the frame is NOT emitted immediately. Instead,
- *   it is buffered as a "candidate." On the NEXT frame, we check if the
- *   content has settled (driftBlocks ≤ threshold). If settled, we emit the
- *   current (clean) frame with the candidate's timestamp. This prevents
- *   capturing blurry mid-transition frames.
- *
- * 💡 CONSIDERATION: DUPLICATE DETECTION — LAST HASH ONLY
- *   isDuplicate() only compares against the LAST saved hash, not all of
- *   them. This is intentional: consecutive dedup filters codec artifacts
- *   between keyframes, while still allowing a presenter to revisit an
- *   earlier slide (A → B → A) and have it captured as a new timeline event.
- *   Global dedup would silently swallow legitimate revisits and create
- *   unexplained gaps in the timeline.
+ * Because DSSIM is continuous against the baseline, gradual additions (bullet
+ * points, live coding, handwriting) accumulate naturally without needing a
+ * separate cumulative-drift subsystem or perceptual-hash dedup pass.
  */
 
 import type { SlideExtractorOptions, ExtractionMetrics } from '../types';
 import type { WasmBridge } from './WasmBridge';
 import type { ImageRenderer } from './ImageRenderer';
+
+/**
+ * Map user-facing sensitivity (1–100, default 50) to a Tiled DSSIM threshold.
+ * Exponential scaling makes the slider feel linear:
+ *   - sensitivity =   1 → 0.250 (strict: full-slide transitions only)
+ *   - sensitivity =  25 → 0.114
+ *   - sensitivity =  50 → 0.051 (balanced default)
+ *   - sensitivity =  75 → 0.023 (catches incremental bullets / writing)
+ *   - sensitivity = 100 → 0.010 (ultra-sensitive: single-line edits)
+ */
+export function sensitivityToThreshold(sensitivity: number): number {
+  const s = Math.max(1, Math.min(100, sensitivity));
+  return 0.25 * Math.pow(0.04, (s - 1) / 99);
+}
 
 export class SlideDetector {
   private options: SlideExtractorOptions;
@@ -56,19 +50,12 @@ export class SlideDetector {
 
   // Detection state
   private hasBaseline = false;
-  private savedHashes: bigint[] = [];
-  private lastSlideTime = -10;
+  private lastSlideTime = -Infinity;
+  /** Non-null while in SETTLING state; holds timestamp when transition began. */
+  private pendingTriggerTs: number | null = null;
 
-  // Deferred emit (Stability Gate)
-  private pendingCandidate: { frame: VideoFrame; timestamp: number; dhash: bigint } | null = null;
-  
-  // Reference to last processed frame for flush() end-of-video logic
+  /** Reference to most recent decoded frame for end-of-video flush(). */
   lastProcessedFrame: VideoFrame | null = null;
-
-  // Three-pointer cumulative drift tracking
-  private cumulativeDrift = 0;
-  private settledSinceTime = -1;
-  private driftStartTime = 0;
 
   constructor(
     options: SlideExtractorOptions,
@@ -83,256 +70,127 @@ export class SlideDetector {
   }
 
   /** Reset all detection state (called on configure). */
-  reset(metrics: ExtractionMetrics) {
+  reset(metrics: ExtractionMetrics): void {
     this.metrics = metrics;
     this.hasBaseline = false;
-    this.savedHashes = [];
-    this.lastSlideTime = -10;
-    this.cumulativeDrift = 0;
-    this.settledSinceTime = -1;
-    if (this.pendingCandidate) {
-      try { this.pendingCandidate.frame.close(); } catch {}
-      this.pendingCandidate = null;
-    }
+    this.lastSlideTime = -Infinity;
+    this.pendingTriggerTs = null;
     if (this.lastProcessedFrame) {
-      try { this.lastProcessedFrame.close(); } catch {}
+      try { this.lastProcessedFrame.close(); } catch { /* already closed */ }
       this.lastProcessedFrame = null;
     }
   }
 
   /**
-   * Process a single decoded frame: extract pixels, compare, capture.
-   * Frame is ALWAYS closed at the end.
-   *
-   * Integrates: adaptive noise floor, color detection, camera shake filter.
+   * Process one decoded VideoFrame.
+   * Always closes the input frame in finally{} to prevent GPU texture leaks.
    */
-  processFrame(frame: VideoFrame, timestamp: number, processedFrames: { value: number }) {
+  processFrame(frame: VideoFrame, timestamp: number, processedFrames: { value: number }): void {
     this.metrics.totalFrames++;
     this.metrics.lastFrameTimestamp = timestamp;
     processedFrames.value++;
 
-    // ⚠️ CRITICAL: frame.close() MUST be called on every path.
-    // Wrapping in try/finally guarantees no GPU memory leak even if
-    // shift_current_to_prev() or captureFrameToRgba() throws.
     try {
       this.bridge.shiftCurrentToPrev();
       this.bridge.captureFrameToRgba(frame);
+      this.bridge.convertRgbaToGray();
 
-    // === Frame captured. Only WASM buffers from here. ===
-
-    // Convert RGBA → grayscale for block comparison
-    this.bridge.convertRgbaToGray();
-
-    if (!this.hasBaseline) {
-      this.bridge.copyBufferBToA();
-      const dhash = this.bridge.computeDhash();
-      this.savedHashes.push(dhash);
-      this.renderer.emitSlideFromFrame(frame, timestamp);
-      this.hasBaseline = true;
-      this.lastSlideTime = timestamp;
-      return;
-    }
-
-    // === THREE-POINTER COMPARISON (both modes) ===
-    const { edgeThreshold, densityThresholdPct, blockThreshold } = this.options;
-
-    // Pointer 1→3: Baseline (A) vs Current (B)
-    const mask = this.options.ignoreMask;
-    const mainChanges = this.bridge.compareFrames(edgeThreshold, densityThresholdPct, mask);
-
-    // Pointer 2→3: Previous (Prev) vs Current (B) — consecutive drift
-    const driftBlocks = this.bridge.comparePrevCurrent(edgeThreshold, densityThresholdPct, mask);
-
-    // Override deferred emit for turbo mode where consecutive frames (keyframes)
-    // are already static snapshots far apart, so there's no mid-transition blur.
-    const useDeferred = this.options.useDeferredEmit && this.options.mode !== 'turbo';
-
-    // --- Transition Filter (Deferred Emit) ---
-    let candidateConfirmedThisFrame = false;
-    if (useDeferred && this.pendingCandidate) {
-      const allowedDrift = Math.max(1, Math.floor(blockThreshold * 0.3));
-      const candidateAge = timestamp - this.pendingCandidate.timestamp;
-      
-      // Prevent indefinite starvation by capping candidate age (timeout).
-      // Max age is based on minSlideDuration (typically 3s).
-      const maxAge = Math.max(2, this.options.minSlideDuration);
-      
-      if (driftBlocks <= allowedDrift || candidateAge >= maxAge) {
-        // SETTLED or TIMED OUT. Emit the current settled frame (or candidate if age timed out).
-        const dhash = this.bridge.computeDhash();
-        if (!this.isDuplicate(dhash)) {
-          this.savedHashes.push(dhash);
-          this.renderer.emitSlideFromFrame(frame, this.pendingCandidate.timestamp);
-        }
-        // Always advance baseline and timing, even on duplicate, to avoid freeze.
-        this.bridge.copyBufferBToA();
+      if (!this.hasBaseline) {
+        this.bridge.commitCurrentAsBaseline();
+        this.renderer.emitSlideFromFrame(frame, timestamp);
+        this.hasBaseline = true;
         this.lastSlideTime = timestamp;
-        
-        this.pendingCandidate.frame.close();
-        this.pendingCandidate = null;
-        
-        this.cumulativeDrift = 0;
-        this.settledSinceTime = -1;
-        candidateConfirmedThisFrame = true;
-      }
-    }
-
-    // Track cumulative drift
-    const staticDriftLimit = Math.max(2, Math.floor(blockThreshold * 0.15));
-    if (driftBlocks > staticDriftLimit) {
-      if (this.cumulativeDrift === 0) {
-        this.driftStartTime = timestamp;
-      }
-      this.cumulativeDrift += driftBlocks;
-      this.settledSinceTime = -1; // content is still moving
-    } else {
-      // Content is stable — mark when it first settled
-      if (this.settledSinceTime < 0) this.settledSinceTime = timestamp;
-    }
-
-    // Reset drift if too long without trigger (prevents webcam noise buildup).
-    // Runs BEFORE cooldown so drift doesn't accumulate unchecked during cooldown.
-    if (
-      !candidateConfirmedThisFrame &&
-      this.cumulativeDrift > 0 &&
-      (timestamp - this.driftStartTime) > this.options.noiseResetSeconds &&
-      mainChanges < Math.floor(blockThreshold * this.options.noiseMainRatio)
-    ) {
-      this.cumulativeDrift = 0;
-      this.settledSinceTime = -1;
-    }
-
-    // === EMIT CONDITIONS ===
-    const timeSinceLastSlide = timestamp - this.lastSlideTime;
-    const minTime = this.options.minSlideDuration;
-
-    if (timeSinceLastSlide < minTime) {
-      return;
-    }
-
-    let shouldEmit = false;
-    let emitInstantly = false;
-    let emitTimestamp = timestamp;
-
-    if (!candidateConfirmedThisFrame && !this.pendingCandidate) {
-      // Condition 1: Direct threshold — A vs B shows big change
-      if (mainChanges >= blockThreshold) {
-        shouldEmit = true;
+        return;
       }
 
-      // Condition 2: Cumulative drift — small changes piled up AND content settled
-      if (
-        !shouldEmit &&
-        this.cumulativeDrift >= blockThreshold * this.options.cumulativeDriftMultiplier &&
-        mainChanges >= Math.max(1, Math.floor(blockThreshold * 0.5)) &&
-        this.settledSinceTime >= 0 && (timestamp - this.settledSinceTime) >= this.options.cumulativeSettledSeconds
-      ) {
-        shouldEmit = true;
-        emitInstantly = true;
-        emitTimestamp = this.driftStartTime;
-      }
-    }
+      const threshold = sensitivityToThreshold(this.options.sensitivity);
+      const mask = this.options.ignoreMask;
+      const baselineDiff = this.bridge.compareBaselineToCurrent(mask);
 
-    if (shouldEmit) {
-      if (useDeferred && !emitInstantly) {
-        if (this.pendingCandidate) {
-          this.pendingCandidate.frame.close();
+      // In turbo mode, keyframes are already static snapshots far apart —
+      // deferring until the next keyframe drops short slides.
+      const useDeferred = this.options.useDeferredEmit && this.options.mode !== 'turbo';
+
+      // ── SETTLING STATE ──
+      if (useDeferred && this.pendingTriggerTs !== null) {
+        const motion = this.bridge.comparePrevToCurrent(mask);
+        const settleLimit = threshold * 0.25;
+        const age = timestamp - this.pendingTriggerTs;
+        const maxSettleTime = Math.max(2, this.options.minSlideDuration);
+
+        if (motion <= settleLimit || age >= maxSettleTime) {
+          // Re-check against baseline: skips transient popups that reverted
+          // to the previous slide (consecutive dedup with zero extra hash pass).
+          if (baselineDiff >= threshold) {
+            this.renderer.emitSlideFromFrame(frame, this.pendingTriggerTs);
+            this.bridge.commitCurrentAsBaseline();
+            this.lastSlideTime = timestamp;
+          }
+          this.pendingTriggerTs = null;
         }
-        this.pendingCandidate = {
-          frame: frame.clone(),
-          timestamp: emitTimestamp,
-          dhash: this.bridge.computeDhash(),
-        };
-      } else {
-        const dhash = this.bridge.computeDhash();
-        if (!this.isDuplicate(dhash)) {
-          this.savedHashes.push(dhash);
-          this.renderer.emitSlideFromFrame(frame, emitTimestamp);
-        }
-        // Always advance baseline, even on duplicate (prevents baseline freeze)
-        this.bridge.copyBufferBToA();
-        this.lastSlideTime = emitTimestamp;
-        this.cumulativeDrift = 0;
-        this.settledSinceTime = -1;
+        return;
       }
-    }
 
+      // ── STABLE STATE ──
+      if (timestamp - this.lastSlideTime < this.options.minSlideDuration) {
+        return;
+      }
+
+      if (baselineDiff >= threshold) {
+        if (useDeferred) {
+          this.pendingTriggerTs = timestamp;
+        } else {
+          this.renderer.emitSlideFromFrame(frame, timestamp);
+          this.bridge.commitCurrentAsBaseline();
+          this.lastSlideTime = timestamp;
+        }
+      }
     } finally {
       if (this.lastProcessedFrame) {
-        try { this.lastProcessedFrame.close(); } catch {}
+        try { this.lastProcessedFrame.close(); } catch { /* already closed */ }
       }
       try {
         this.lastProcessedFrame = frame.clone();
-      } catch (e) {
+      } catch {
         this.lastProcessedFrame = null;
       }
       try {
         frame.close();
-      } catch {}
+      } catch { /* already closed */ }
     }
   }
 
   /**
-   * Flush the final pending candidate or check for end-of-video drift.
-   * Called by SlideExtractor.flush() when the video ends.
+   * Flush any pending transition or accumulated final-frame edits at EOF.
+   * Called by SlideExtractor.flush() after decoder drains.
    */
-  flushFinalSlide() {
-    if (this.pendingCandidate) {
-      // Only emit if it's not a duplicate of the last slide
-      if (!this.isDuplicate(this.pendingCandidate.dhash)) {
-        this.renderer.emitSlideFromFrame(this.pendingCandidate.frame, this.pendingCandidate.timestamp);
-      }
-      this.pendingCandidate.frame.close();
-      this.pendingCandidate = null;
-    } else if (this.metrics.lastFrameTimestamp !== undefined && this.lastProcessedFrame) {
-      // If the video ended in the middle of a slow drawing transition, it never reached the 
-      // staticCount required to trigger Condition 2 or 3.
-      // We check if the final frame (Buffer B) is meaningfully different from the last emitted slide (Buffer A).
-      const mainChanges = this.bridge.compareFrames(
-        this.options.edgeThreshold, 
-        this.options.densityThresholdPct, 
-        this.options.ignoreMask
-      );
-      
-      const partialThreshold = Math.floor(this.options.blockThreshold * 0.5);
-      const dhash = this.bridge.computeDhash();
-      
-      if (mainChanges >= partialThreshold && !this.isDuplicate(dhash)) {
-        // Emit the final state of the video
-        const emitTs = this.cumulativeDrift > 0 ? this.driftStartTime : this.metrics.lastFrameTimestamp;
-        this.renderer.emitSlideFromFrame(this.lastProcessedFrame, emitTs);
+  flushFinalSlide(): void {
+    if (this.lastProcessedFrame && this.metrics.lastFrameTimestamp !== undefined && this.hasBaseline) {
+      const threshold = sensitivityToThreshold(this.options.sensitivity);
+      const baselineDiff = this.bridge.compareBaselineToCurrent(this.options.ignoreMask);
+
+      if (this.pendingTriggerTs !== null) {
+        if (baselineDiff >= threshold) {
+          this.renderer.emitSlideFromFrame(this.lastProcessedFrame, this.pendingTriggerTs);
+        }
+        this.pendingTriggerTs = null;
+      } else if (baselineDiff >= threshold * 0.5) {
+        this.renderer.emitSlideFromFrame(this.lastProcessedFrame, this.metrics.lastFrameTimestamp);
       }
     }
 
     if (this.lastProcessedFrame) {
-      this.lastProcessedFrame.close();
+      try { this.lastProcessedFrame.close(); } catch { /* already closed */ }
       this.lastProcessedFrame = null;
     }
   }
 
-  /** Forcibly release GPU resources (VideoFrame clones). */
-  destroy() {
+  /** Forcibly release retained GPU VideoFrame clones. */
+  destroy(): void {
+    this.pendingTriggerTs = null;
     if (this.lastProcessedFrame) {
-      try { this.lastProcessedFrame.close(); } catch {}
+      try { this.lastProcessedFrame.close(); } catch { /* already closed */ }
       this.lastProcessedFrame = null;
     }
-    if (this.pendingCandidate) {
-      try { this.pendingCandidate.frame.close(); } catch {}
-      this.pendingCandidate = null;
-    }
-  }
-
-  // ─── Helpers ───
-
-  private static hammingDistance(a: bigint, b: bigint): number {
-    let xor = a ^ b, dist = 0;
-    while (xor > 0n) { if (xor & 1n) dist++; xor >>= 1n; }
-    return dist;
-  }
-
-  private isDuplicate(hash: bigint): boolean {
-    if (this.savedHashes.length === 0) return false;
-    return SlideDetector.hammingDistance(this.savedHashes[this.savedHashes.length - 1], hash)
-      <= this.options.dhashDuplicateThreshold;
   }
 }

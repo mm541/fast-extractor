@@ -1,29 +1,21 @@
 /**
  * ============================================================================
- * worker.ts — Stateless Compute Worker
+ * worker.ts — Media Demux & Extraction Worker
  * ============================================================================
  *
- * This worker is a pure decoder/extractor. It receives pre-prepared data from
- * the main thread (FastExtractor) and performs:
- *   Phase 1: Audio Extraction — receives a FileSystemFileHandle, reads it
- *            synchronously via SyncAccessHandle, runs Rust/WASM Symphonia.
- *   Phase 2: Video Slide Extraction — receives pre-demuxed video chunks,
- *            decodes via WebCodecs, diffs via WASM perceptual hashing.
- *
- * The worker has ZERO knowledge of:
- *   - OPFS directory structure (no navigator.storage calls)
- *   - WebDemuxer (runs on the main thread)
- *   - File ingestion (handled by FastExtractor)
- *   - Cleanup (handled by FastExtractor)
+ * Receives an OPFS FileSystemFileHandle from FastExtractor and executes:
+ *   Pass 1: Audio Extraction — FFmpeg WASM demuxer + TS AudioRemuxer (lossless)
+ *   Pass 2: Video Slide Extraction — FFmpeg WASM demuxer + WebCodecs VideoDecoder
+ *           + Rust/WASM Tiled DSSIM detector + OffscreenCanvas JPEG/WebP encode
  *
  * ⚠️ CRITICAL: MEMORY MANAGEMENT RULES
  *   1. ALWAYS close VideoFrames immediately after copying pixels to WASM buffers.
- *   2. Call AudioExtractor.free() explicitly after audio extraction.
- *   3. Set wasmBuffer = undefined after WASM init to free ~560KB.
- *   4. Use ArrayBuffer transfer (postMessage with transferList) for slides.
+ *   2. ALWAYS free DemuxerPackets in finally{} blocks.
+ *   3. Destroy SlideExtractor, FFmpegDemuxer, and SyncAccessHandle in finally{}.
+ *   4. Transfer ArrayBuffers via postMessage transferList (zero-copy).
  *
  * MESSAGE FLOW:
- *   Main → Worker: CONFIG → INIT → EXTRACT_AUDIO → CONFIG_DECODER → VIDEO_CHUNK* → VIDEO_DONE
+ *   Main → Worker: CONFIG → EXTRACT_MEDIA
  *   Worker → Main: STATUS | AUDIO_CHUNK | AUDIO_DONE | SLIDE | ALL_DONE | ERROR
  */
 
@@ -38,7 +30,15 @@ self.onerror = (event: string | Event, source?: string, lineno?: number, colno?:
 };
 
 
-import init, { compare_frames, compare_prev_current, compute_dhash, init_arena, get_buffer_a_ptr, get_buffer_b_ptr, get_buffer_prev_ptr, get_rgba_buffer_ptr, shift_current_to_prev, copy_rgba_to_gray } from './wasm/wasm_extractor';
+import init, {
+    init_arena,
+    get_rgba_buffer_ptr,
+    shift_current_to_prev,
+    copy_rgba_to_gray,
+    commit_baseline,
+    compare_baseline_current,
+    compare_prev_current,
+} from './wasm/wasm_extractor';
 import wasmUrl from './wasm/wasm_extractor_bg.wasm?url';
 import { SlideExtractor } from './video/extractor';
 import type { SlideExtractorOptions } from './video/extractor';
@@ -48,21 +48,14 @@ import { AudioRemuxer } from './audio/audio-remuxer';
 import type { FFmpegDemuxer as FFmpegDemuxerType, ModuleFactory } from '../../ffmpeg-wasm-demuxer/src/index';
 
 // ─── WORKER STATE ───
-let shouldExtractAudio = true;               // Controlled via CONFIG
-let shouldExtractSlides = true;              // Controlled via CONFIG
-
-
-// Slide extraction state
 let pendingSlideEncodes = 0;
 /**
  * Detection config — updated via CONFIG message before extraction starts.
- * See extractor.ts SlideExtractorOptions for full documentation of each field.
+ * See types.ts SlideExtractorOptions for full documentation of each field.
  */
 let detectionConfig: Partial<SlideExtractorOptions> = {
     mode: 'turbo',
-    edgeThreshold: 30,
-    blockThreshold: 12,
-    densityThresholdPct: 5,
+    sensitivity: 50,
 };
 
 /**
@@ -98,14 +91,11 @@ function createSyncAccessHandleWithTimeout(
 }
 
 self.onmessage = async (e: MessageEvent) => {
-    const { type, data, config } = e.data;
+    const { type, config } = e.data;
     
     try {
         if (type === 'CONFIG') {
-            if (data?.extractAudio !== undefined) shouldExtractAudio = data.extractAudio;
-            if (data?.extractSlides !== undefined) shouldExtractSlides = data.extractSlides;
             if (config) detectionConfig = { ...detectionConfig, ...config };
-            console.log("Worker Config Updated:", detectionConfig, { shouldExtractAudio, shouldExtractSlides });
             return;
         }
 
@@ -244,20 +234,16 @@ self.onmessage = async (e: MessageEvent) => {
                     };
 
                     slideExtractor = new SlideExtractor(
-                        { 
-                            init_arena, 
-                            get_buffer_a_ptr, 
-                            get_buffer_b_ptr, 
-                            get_buffer_prev_ptr,
+                        {
+                            init_arena,
                             get_rgba_buffer_ptr,
                             shift_current_to_prev,
                             copy_rgba_to_gray,
-                            compare_frames, 
+                            commit_baseline,
+                            compare_baseline_current,
                             compare_prev_current,
-                            compute_dhash, 
-
-                            memory: wasmModule.memory
-                        } as any,
+                            memory: wasmModule.memory,
+                        },
                         finalOptions
                     );
 

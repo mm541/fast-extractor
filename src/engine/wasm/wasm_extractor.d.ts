@@ -2,40 +2,31 @@
 /* eslint-disable */
 
 /**
- * Compare Baseline (A) vs Current (B). mask=0 to compare all blocks.
- * Caches B's edge map — subsequent calls with the same B skip recomputation.
+ * Commit current grayscale frame as the new baseline (raw_b → raw_a).
  */
-export function compare_frames(edge_threshold: number, density_num: number, mask: bigint): number;
+export function commit_baseline(): void;
 
 /**
- * Consecutive frame drift: edge-density comparison of Prev vs B.
- * Same algorithm as compare_frames but uses raw_prev instead of raw_a.
- * Returns count of grid blocks that changed (0-64).
- * Reuses B's cached edge map from compare_frames if available.
+ * Structural dissimilarity between Baseline (raw_a) and Current (raw_b) in [0.0, 1.0].
  */
-export function compare_prev_current(edge_threshold: number, density_num: number, mask: bigint): number;
-
-export function compute_dhash(is_buffer_b: boolean): bigint;
+export function compare_baseline_current(mask: bigint): number;
 
 /**
- * Hardware-accelerated grayscale conversion in Rust.
- * Uses zipped iterators so LLVM can prove slice bounds at compile time,
- * eliminating all per-pixel bounds checks and enabling SIMD auto-vectorization.
+ * Structural dissimilarity between Previous (raw_prev) and Current (raw_b) in [0.0, 1.0].
  */
-export function copy_rgba_to_gray(is_target_b: boolean): void;
+export function compare_prev_current(mask: bigint): number;
 
-export function get_buffer_a_ptr(): number;
-
-export function get_buffer_b_ptr(): number;
-
-export function get_buffer_prev_ptr(): number;
+/**
+ * Convert RGBA staging buffer into grayscale in current buffer (raw_b).
+ */
+export function copy_rgba_to_gray(): void;
 
 export function get_rgba_buffer_ptr(): number;
 
 export function init_arena(): void;
 
 /**
- * Efficient rotation: Current becomes Previous
+ * Rotate current grayscale frame into previous buffer (raw_b → raw_prev).
  */
 export function shift_current_to_prev(): void;
 
@@ -43,13 +34,10 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
-    readonly compare_frames: (a: number, b: number, c: bigint) => number;
-    readonly compare_prev_current: (a: number, b: number, c: bigint) => number;
-    readonly compute_dhash: (a: number) => bigint;
-    readonly copy_rgba_to_gray: (a: number) => void;
-    readonly get_buffer_a_ptr: () => number;
-    readonly get_buffer_b_ptr: () => number;
-    readonly get_buffer_prev_ptr: () => number;
+    readonly commit_baseline: () => void;
+    readonly compare_baseline_current: (a: bigint) => number;
+    readonly compare_prev_current: (a: bigint) => number;
+    readonly copy_rgba_to_gray: () => void;
     readonly get_rgba_buffer_ptr: () => number;
     readonly init_arena: () => void;
     readonly shift_current_to_prev: () => void;

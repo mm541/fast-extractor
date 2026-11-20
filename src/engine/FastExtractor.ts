@@ -250,24 +250,32 @@ export class FastExtractor {
             }, { once: true });
           }
 
-          // 3. Configure — extract asset URLs from options before sending detection config
-          const {
-            mode = 'turbo',
-            wasmUrl: _wasmUrl,           // consumed above, don't forward
-            worker: _workerOpt,          // consumed above, don't forward
-            extractAudio = true,         // default: extract audio
-            extractSlides = true,        // default: extract slides
-            buildManifest: _buildManifest, // consumed by audio pipeline, don't forward to slide detection
-            ...detectionConfig
-          } = this.options;
+          // 3. Configure — forward only detection & image output options to worker
+          const detectionConfig: Record<string, unknown> = {
+            mode: this.options.mode ?? 'turbo',
+          };
+          const forwardedKeys = [
+            'sampleFps',
+            'sensitivity',
+            'minSlideDuration',
+            'useDeferredEmit',
+            'ignoreMask',
+            'imageQuality',
+            'imageFormat',
+            'exportResolution',
+          ] as const;
+          for (const key of forwardedKeys) {
+            if (this.options[key] !== undefined) {
+              detectionConfig[key] = this.options[key];
+            }
+          }
 
           worker.postMessage({
             type: 'CONFIG',
-            data: { extractAudio, extractSlides },
-            config: { ...detectionConfig, mode },
+            config: detectionConfig,
           });
 
-          // 5. Wire up message → stream translation
+          // 4. Wire up message → stream translation
           const debugMode = this.options.debug ?? false;
           worker.onmessage = (e: MessageEvent) => {
             const { type } = e.data;
@@ -278,10 +286,6 @@ export class FastExtractor {
 
             try {
               switch (type) {
-                case 'INIT_COMPLETE':
-                  // Handshake acknowledged.
-                  break;
-
                 case 'AUDIO_CHUNK':
                   controller.enqueue({
                     type: 'audio',
@@ -484,7 +488,7 @@ export class FastExtractor {
             callbacks.onAudio?.(value.chunk);
             break;
           case 'audio_done':
-            callbacks.onAudioDone?.(value.fileName);
+            callbacks.onAudioDone?.(value.fileName, value.manifest);
             break;
           case 'slide':
             callbacks.onSlide?.({

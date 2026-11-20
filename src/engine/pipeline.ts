@@ -92,8 +92,6 @@ export async function extractMedia(
   originalFileName: string,
 ): Promise<void> {
   try {
-    worker.postMessage({ type: 'STATUS', status: 'Initializing Demuxer...' });
-
     // Get the OPFS file handle to pass to the worker
     const root = await navigator.storage.getDirectory();
     const feDir = await root.getDirectoryHandle('.fast_extractor');
