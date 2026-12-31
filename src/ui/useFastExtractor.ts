@@ -5,26 +5,16 @@
  *
  * Wraps the FastExtractor ReadableStream API into idiomatic React state.
  * Manages progress, slides, audio, errors, and cancellation automatically.
- *
- * Usage:
- *   const {
- *     extract, cancel,
- *     isExtracting, progress, slides, audioBlob, error, metrics
- *   } = useFastExtractor({ mode: 'turbo' });
- *
- *   <button onClick={() => extract(file)}>Extract</button>
- *   <p>{progress.message} — {progress.percent}%</p>
- *   {slides.map(s => <img src={s.url} alt={s.timestamp} />)}
  */
 
-import { useState, useCallback, useRef } from 'react';
+import { useState, useCallback, useRef, useEffect } from 'react';
 import { FastExtractor } from '../engine';
 import type {
   FastExtractorOptions,
   ProgressEvent,
   AudioManifest,
-  IngestedFile
-} from '../engine/types';
+  IngestedFile,
+} from '../engine';
 
 // ─── Hook State Types ───
 
@@ -35,7 +25,7 @@ export interface SlideResult {
   timestamp: string;
   /** Start time in milliseconds */
   startMs: number;
-  /** Raw image ArrayBuffer (WebP) — for programmatic use */
+  /** Raw image ArrayBuffer (JPEG/WebP) — for programmatic use */
   buffer: ArrayBuffer;
 }
 
@@ -69,29 +59,6 @@ export interface UseFastExtractorReturn {
 
 /**
  * React hook that wraps FastExtractor into managed state.
- *
- * @param options - Same options as `new FastExtractor(options)`
- * @returns State and control functions for the extraction lifecycle
- *
- * @example
- * function App() {
- *   const { extract, isExtracting, progress, slides, error } = useFastExtractor({ mode: 'turbo' });
- *   const onFileChange = (e) => extract(e.target.files[0]);
- *
- *   return (
- *     <div>
- *       <input type="file" accept="video/*" onChange={onFileChange} disabled={isExtracting} />
- *       {isExtracting && <p>{progress.message} — {progress.percent}%</p>}
- *       {error && <p style={{ color: 'red' }}>{error.message}</p>}
- *       {slides.map((s, i) => (
- *         <div key={i}>
- *           <img src={s.url} alt={`Slide at ${s.timestamp}`} />
- *           <span>{s.timestamp}</span>
- *         </div>
- *       ))}
- *     </div>
- *   );
- * }
  */
 export function useFastExtractor(options?: FastExtractorOptions): UseFastExtractorReturn {
   const [isExtracting, setIsExtracting] = useState(false);
@@ -104,6 +71,26 @@ export function useFastExtractor(options?: FastExtractorOptions): UseFastExtract
 
   const abortRef = useRef<AbortController | null>(null);
   const audioChunksRef = useRef<ArrayBuffer[]>([]);
+  const slideUrlsRef = useRef<string[]>([]);
+  const optionsRef = useRef<FastExtractorOptions | undefined>(options);
+
+  useEffect(() => {
+    optionsRef.current = options;
+  }, [options]);
+
+  const revokeSlideUrls = useCallback(() => {
+    for (const url of slideUrlsRef.current) {
+      URL.revokeObjectURL(url);
+    }
+    slideUrlsRef.current = [];
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+      revokeSlideUrls();
+    };
+  }, [revokeSlideUrls]);
 
   const cancel = useCallback(() => {
     abortRef.current?.abort();
@@ -112,8 +99,11 @@ export function useFastExtractor(options?: FastExtractorOptions): UseFastExtract
   }, []);
 
   const extract = useCallback((file: File | IngestedFile) => {
-    // Cancel any in-progress extraction
+    // Cancel any in-progress extraction and release previous Object URLs
     abortRef.current?.abort();
+    revokeSlideUrls();
+
+    const activeOptions = optionsRef.current;
 
     // Reset state
     setIsExtracting(true);
@@ -128,7 +118,7 @@ export function useFastExtractor(options?: FastExtractorOptions): UseFastExtract
     const controller = new AbortController();
     abortRef.current = controller;
 
-    const extractor = new FastExtractor(options);
+    const extractor = new FastExtractor(activeOptions);
     const stream = extractor.extract(file, controller.signal);
     const reader = stream.getReader();
 
@@ -145,29 +135,29 @@ export function useFastExtractor(options?: FastExtractorOptions): UseFastExtract
 
             case 'audio_done': {
               if (audioChunksRef.current.length > 0) {
-                // Determine the correct MIME type dynamically
-                let mimeType = 'audio/aac'; // fallback
+                let mimeType = 'audio/aac';
                 if (value.manifest) {
                   mimeType = value.manifest.mime;
                 } else if (value.fileName) {
                   if (value.fileName.endsWith('.mp3')) mimeType = 'audio/mpeg';
                   else if (value.fileName.endsWith('.ogg')) mimeType = 'audio/ogg';
                 }
-                
+
                 const blob = new Blob(audioChunksRef.current, { type: mimeType });
                 setAudioBlob(blob);
               }
               if (value.manifest) {
                 setAudioManifest(value.manifest);
               }
-              audioChunksRef.current = []; // free memory
+              audioChunksRef.current = [];
               break;
             }
 
             case 'slide': {
-              const mimeType = options?.imageFormat === 'webp' ? 'image/webp' : 'image/jpeg';
+              const mimeType = activeOptions?.imageFormat === 'webp' ? 'image/webp' : 'image/jpeg';
               const slideBlob = new Blob([value.imageBuffer], { type: mimeType });
               const url = URL.createObjectURL(slideBlob);
+              slideUrlsRef.current.push(url);
               setSlides(prev => [...prev, {
                 url,
                 timestamp: value.timestamp,
@@ -185,11 +175,9 @@ export function useFastExtractor(options?: FastExtractorOptions): UseFastExtract
           }
         }
 
-        // Stream completed normally
         setIsExtracting(false);
       } catch (err) {
         if (controller.signal.aborted) {
-          // User cancelled — not an error
           setIsExtracting(false);
           return;
         }
@@ -197,7 +185,7 @@ export function useFastExtractor(options?: FastExtractorOptions): UseFastExtract
         setIsExtracting(false);
       }
     })();
-  }, [options]);
+  }, [revokeSlideUrls]);
 
   return { extract, cancel, isExtracting, progress, slides, audioBlob, audioManifest, error, metrics };
 }

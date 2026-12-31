@@ -1,11 +1,30 @@
-import React, { useState } from 'react';
-import GridMaskPicker from '../GridMaskPicker';
-import type { ExtractionConfig, SlideIndexEntry } from '../types';
+import React from 'react';
+import type { ExtractionConfig } from '../types';
+import { countMaskBits } from '../utils';
+import { Icon } from './Icons';
+import { Select } from './Select';
+
+const IMAGE_FORMAT_OPTIONS = [
+    { value: 'jpeg', label: 'JPEG' },
+    { value: 'webp', label: 'WebP' },
+] as const;
+
+const EXPORT_RESOLUTION_OPTIONS = [
+    { value: 424, label: '424 px' },
+    { value: 854, label: '854 px' },
+    { value: 1280, label: '1280 px' },
+    { value: 1920, label: '1920 px' },
+    { value: 0, label: 'Original' },
+] as const;
+
+function rangeFill(val: number, min: number, max: number): React.CSSProperties {
+    const pct = Math.max(0, Math.min(100, ((val - min) / (max - min)) * 100));
+    return { '--fill': `${pct}%` } as React.CSSProperties;
+}
 
 interface ConfigPanelProps {
-    file: File | null;
     config: ExtractionConfig;
-    setConfig: (config: ExtractionConfig) => void;
+    setConfig: React.Dispatch<React.SetStateAction<ExtractionConfig>>;
     extractionMode: 'turbo' | 'sequential';
     setExtractionMode: (mode: 'turbo' | 'sequential') => void;
     extractAudio: boolean;
@@ -15,17 +34,20 @@ interface ConfigPanelProps {
     buildManifest: boolean;
     setBuildManifest: (v: boolean) => void;
     ignoreMask: bigint;
-    setIgnoreMask: (v: bigint) => void;
-    isExtracting: boolean;
+    showMaskEditor: boolean;
+    setShowMaskEditor: (v: boolean) => void;
+    hasFile: boolean;
     isIngesting: boolean;
-    slides: SlideIndexEntry[];
-    audioUrl: string | null;
+    isExtracting: boolean;
+    isComplete: boolean;
+    mobileOpen: boolean;
+    setMobileOpen: (v: boolean) => void;
     startExtraction: () => void;
+    stopExtraction: () => void;
     resetApp: () => void;
 }
 
-const ConfigPanel: React.FC<ConfigPanelProps> = ({
-    file,
+const ConfigPanel: React.FC<ConfigPanelProps> = React.memo(({
     config,
     setConfig,
     extractionMode,
@@ -37,207 +59,275 @@ const ConfigPanel: React.FC<ConfigPanelProps> = ({
     buildManifest,
     setBuildManifest,
     ignoreMask,
-    setIgnoreMask,
-    isExtracting,
+    showMaskEditor,
+    setShowMaskEditor,
+    hasFile,
     isIngesting,
-    slides,
-    audioUrl,
+    isExtracting,
+    isComplete,
+    mobileOpen,
+    setMobileOpen,
     startExtraction,
+    stopExtraction,
     resetApp,
 }) => {
-    const [showMaskEditor, setShowMaskEditor] = useState(false);
+    const isBusy = isExtracting || isIngesting;
+    const slidesDisabled = isBusy || !extractSlides;
+    const noOutputSelected = !extractAudio && !extractSlides;
+    const canStart = hasFile && !isBusy && !noOutputSelected;
+    const maskedCount = countMaskBits(ignoreMask);
 
-    if (!file || isIngesting) {
-        if (!file && !isIngesting) {
-            return (
-                <p style={{ marginTop: '20px', color: 'var(--text-secondary)', textAlign: 'center', fontSize: '0.9rem' }}>
-                    Settings will appear after you select a file.
-                </p>
-            );
-        }
-        return null;
-    }
+    const summaryText = `${extractionMode === 'turbo' ? 'Turbo' : `Seq ${config.sampleFps}fps`} · Sens ${config.sensitivity}${maskedCount > 0 ? ` · Mask ${maskedCount}` : ''}`;
 
     return (
-        <>
-            <p className="hint">Tip: Use <b>"Turbo"</b> mode for 10x faster sampling of long videos.</p>
-        
-            <div className="mode-toggle">
-                <button 
-                    className={`mode-btn ${extractionMode === 'sequential' ? 'active' : ''}`}
-                    onClick={() => setExtractionMode('sequential')}
-                    disabled={isExtracting}
-                >
-                    🎯 Sequential
-                </button>
-                <button 
-                    className={`mode-btn ${extractionMode === 'turbo' ? 'active' : ''}`}
-                    onClick={() => setExtractionMode('turbo')}
-                    disabled={isExtracting}
-                >
-                    🚀 Turbo
-                </button>
-            </div>
+        <div className="fx-config-shell">
+            {/* Mobile collapsible settings trigger (hidden on desktop) */}
+            <button
+                type="button"
+                className="fx-mobile-settings-toggle"
+                onClick={() => setMobileOpen(!mobileOpen)}
+                aria-expanded={mobileOpen}
+            >
+                <span className="fx-mobile-settings-left">
+                    <Icon name="sliders" size={14} />
+                    <span>Settings</span>
+                    <span className="fx-mobile-settings-summary">{summaryText}</span>
+                </span>
+                <span className={`fx-select-chevron ${mobileOpen ? 'rotated' : ''}`}>
+                    <Icon name="chevronDown" size={14} />
+                </span>
+            </button>
 
-            <div className="extract-toggles">
-                <label className={`extract-toggle-btn ${extractAudio ? 'active' : ''}`}>
-                    <input
-                        type="checkbox"
-                        checked={extractAudio}
-                        onChange={e => setExtractAudio(e.target.checked)}
-                        disabled={isExtracting}
-                    />
-                    🎧 Extract Audio
-                </label>
-                <label className={`extract-toggle-btn ${buildManifest ? 'active' : ''}`}>
-                    <input
-                        type="checkbox"
-                        checked={buildManifest}
-                        onChange={e => setBuildManifest(e.target.checked)}
-                        disabled={isExtracting || !extractAudio}
-                    />
-                    📄 Build Manifest
-                </label>
-                <label className={`extract-toggle-btn ${extractSlides ? 'active' : ''}`}>
-                    <input
-                        type="checkbox"
-                        checked={extractSlides}
-                        onChange={e => setExtractSlides(e.target.checked)}
-                        disabled={isExtracting}
-                    />
-                    🖼️ Extract Slides
-                </label>
-            </div>
-
-            {/* Mask Editor Toggle + Picker */}
-            {file && (
-                <div style={{ marginTop: '12px' }}>
+            <div className={`fx-config-body ${mobileOpen ? 'open' : ''}`}>
+                <div
+                    className="fx-seg"
+                    role="tablist"
+                    aria-label="Extraction mode"
+                    style={{ '--seg-index': extractionMode === 'turbo' ? 0 : 1 } as React.CSSProperties}
+                >
+                    <div className="fx-seg-indicator" />
                     <button
-                        className={`mode-btn ${showMaskEditor ? 'active' : ''}`}
-                        onClick={() => setShowMaskEditor(!showMaskEditor)}
-                        disabled={isExtracting}
-                        style={{ width: '100%', fontSize: '13px' }}
+                        type="button"
+                        role="tab"
+                        aria-selected={extractionMode === 'turbo'}
+                        className={`fx-seg-btn ${extractionMode === 'turbo' ? 'active' : ''}`}
+                        onClick={() => setExtractionMode('turbo')}
+                        disabled={isBusy}
                     >
-                        🎭 {showMaskEditor ? 'Hide' : 'Show'} Region Mask {ignoreMask > 0n ? '(Active)' : ''}
+                        Turbo
                     </button>
-                    {showMaskEditor && (
-                        <div style={{ marginTop: '10px', display: 'flex', justifyContent: 'center', boxSizing: 'border-box', width: '100%', padding: '0 8px' }}>
-                            <GridMaskPicker
-                                file={file}
-                                mask={ignoreMask}
-                                onMaskChange={setIgnoreMask}
-                                disabled={isExtracting}
+                    <button
+                        type="button"
+                        role="tab"
+                        aria-selected={extractionMode === 'sequential'}
+                        className={`fx-seg-btn ${extractionMode === 'sequential' ? 'active' : ''}`}
+                        onClick={() => setExtractionMode('sequential')}
+                        disabled={isBusy}
+                    >
+                        Sequential
+                    </button>
+                </div>
+
+                <div className="fx-group">
+                    <div className="fx-group-title">Outputs</div>
+                    <div className="fx-group-card">
+                        <label className={`fx-switch ${extractAudio ? 'on' : ''} ${isBusy ? 'disabled' : ''}`}>
+                            <input
+                                type="checkbox"
+                                checked={extractAudio}
+                                onChange={e => setExtractAudio(e.target.checked)}
+                                disabled={isBusy}
+                            />
+                            <span className="fx-row-label">
+                                <span className="fx-row-label-icon"><Icon name="audio" size={14} /></span>
+                                Audio track
+                            </span>
+                            <span className="fx-switch-track"><span className="fx-switch-thumb" /></span>
+                        </label>
+                        <label className={`fx-switch ${buildManifest && extractAudio ? 'on' : ''} ${isBusy || !extractAudio ? 'disabled' : ''}`}>
+                            <input
+                                type="checkbox"
+                                checked={buildManifest}
+                                onChange={e => setBuildManifest(e.target.checked)}
+                                disabled={isBusy || !extractAudio}
+                            />
+                            <span className="fx-row-label">
+                                <span className="fx-row-label-icon"><Icon name="manifest" size={14} /></span>
+                                Audio manifest
+                            </span>
+                            <span className="fx-switch-track"><span className="fx-switch-thumb" /></span>
+                        </label>
+                        <label className={`fx-switch ${extractSlides ? 'on' : ''} ${isBusy ? 'disabled' : ''}`}>
+                            <input
+                                type="checkbox"
+                                checked={extractSlides}
+                                onChange={e => setExtractSlides(e.target.checked)}
+                                disabled={isBusy}
+                            />
+                            <span className="fx-row-label">
+                                <span className="fx-row-label-icon"><Icon name="slides" size={14} /></span>
+                                Slides
+                            </span>
+                            <span className="fx-switch-track"><span className="fx-switch-thumb" /></span>
+                        </label>
+                    </div>
+                </div>
+
+                <div className={`fx-group ${!extractSlides ? 'fx-group-muted' : ''}`}>
+                    <div className="fx-group-title">Detection</div>
+                    <div className="fx-group-card">
+                        {extractionMode === 'sequential' && (
+                            <div className="fx-row-stack">
+                                <div className="fx-row-head">
+                                    <span className="fx-row-label">Sample Rate</span>
+                                    <span className="fx-row-meta">{config.sampleFps} fps</span>
+                                </div>
+                                <input
+                                    className="fx-range"
+                                    type="range" min="0.2" max="10" step="0.2"
+                                    value={config.sampleFps}
+                                    style={rangeFill(config.sampleFps, 0.2, 10)}
+                                    onChange={e => setConfig(prev => ({ ...prev, sampleFps: Number(e.target.value) }))}
+                                    disabled={slidesDisabled}
+                                    aria-label="Sample rate in frames per second"
+                                />
+                            </div>
+                        )}
+                        <div className="fx-row-stack">
+                            <div className="fx-row-head">
+                                <span className="fx-row-label">Sensitivity</span>
+                                <span className="fx-row-meta">{config.sensitivity}</span>
+                            </div>
+                            <input
+                                className="fx-range"
+                                type="range" min="1" max="100" step="1"
+                                value={config.sensitivity}
+                                style={rangeFill(config.sensitivity, 1, 100)}
+                                onChange={e => setConfig(prev => ({ ...prev, sensitivity: Number(e.target.value) }))}
+                                disabled={slidesDisabled}
+                                aria-label="Slide change sensitivity"
                             />
                         </div>
-                    )}
-                </div>
-            )}
-
-            <div className="settings-grid">
-                {extractionMode === 'sequential' && (
-                    <div className="setting-item">
-                        <label>Accurate FPS: <strong>{config.sampleFps}</strong></label>
-                        <input 
-                            type="range" min="0.2" max="10" step="0.2" 
-                            value={config.sampleFps} onChange={e => setConfig({...config, sampleFps: Number(e.target.value)})} 
-                            disabled={isExtracting}
-                            aria-label="Frames per second to sample in accurate mode"
-                        />
-                    </div>
-                )}
-                <div className="setting-item">
-                    <label>Sensitivity: <strong>{config.sensitivity}</strong></label>
-                    <input 
-                        type="range" min="1" max="100" step="1" 
-                        value={config.sensitivity} onChange={e => setConfig({...config, sensitivity: Number(e.target.value)})} 
-                        disabled={isExtracting}
-                        aria-label="Slide change sensitivity (higher catches smaller edits)"
-                    />
-                </div>
-                <div className="setting-item">
-                    <label>Min Slide Duration: <strong>{config.minSlideDuration}s</strong></label>
-                    <input 
-                        type="range" min="1" max="30" step="1" 
-                        value={config.minSlideDuration} onChange={e => setConfig({...config, minSlideDuration: Number(e.target.value)})} 
-                        disabled={isExtracting}
-                        aria-label="Minimum duration between slides"
-                    />
-                </div>
-
-                <div className="setting-item">
-                    <label>Image Quality: <strong>{Math.round(config.imageQuality! * 100)}%</strong></label>
-                    <input 
-                        type="range" min="0.1" max="1.0" step="0.1" 
-                        value={config.imageQuality} onChange={e => setConfig({...config, imageQuality: Number(e.target.value)})} 
-                        disabled={isExtracting}
-                        aria-label="Extracted slide WebP quality"
-                    />
-                </div>
-                <div className="setting-item">
-                    <label>Format: <strong>{config.imageFormat === 'jpeg' ? 'JPEG' : 'WebP'}</strong></label>
-                    <select
-                        value={config.imageFormat}
-                        onChange={e => setConfig({...config, imageFormat: e.target.value as 'webp' | 'jpeg'})}
-                        disabled={isExtracting}
-                        aria-label="Output image format"
-                    >
-                        <option value="webp">WebP (smaller)</option>
-                        <option value="jpeg">JPEG (faster)</option>
-                    </select>
-                </div>
-                <div className="setting-item">
-                    <label>Export Res: <strong>{config.exportResolution === 0 ? 'Original' : config.exportResolution + 'px'}</strong></label>
-                    <select 
-                        value={config.exportResolution} 
-                        onChange={e => setConfig({...config, exportResolution: Number(e.target.value)})} 
-                        disabled={isExtracting}
-                        aria-label="Output image max width"
-                    >
-                        <option value={424}>Low (424px)</option>
-                        <option value={854}>Medium (854px)</option>
-                        <option value={1280}>HD (1280px)</option>
-                        <option value={1920}>Full HD (1920px)</option>
-                        <option value={0}>Original Size</option>
-                    </select>
-                </div>
-                <div className="setting-item" style={{ gridColumn: '1 / -1' }}>
-                    <label style={{ display: 'flex', alignItems: 'center', gap: '12px', cursor: 'pointer', background: 'rgba(255,255,255,0.03)', padding: '16px', borderRadius: '12px', border: '1px solid rgba(255,255,255,0.1)' }}>
-                        <input 
-                            type="checkbox" 
-                            checked={config.useDeferredEmit} 
-                            onChange={e => setConfig({...config, useDeferredEmit: e.target.checked})}
-                            disabled={isExtracting}
-                            style={{ width: '20px', height: '20px', accentColor: 'var(--accent)' }}
-                        />
-                        <div>
-                            <strong style={{ color: 'var(--accent)', display: 'block', fontSize: '1rem', marginBottom: '4px' }}>Transition Filter (Deferred Emit)</strong>
-                            <span style={{ fontSize: '0.85rem', color: 'var(--text-secondary)' }}>Waits for slides to stop moving before emitting to prevent blurry mid-transition frames (Sequential mode).</span>
+                        <div className="fx-row-stack">
+                            <div className="fx-row-head">
+                                <span className="fx-row-label">Min Slide Duration</span>
+                                <span className="fx-row-meta">{config.minSlideDuration}s</span>
+                            </div>
+                            <input
+                                className="fx-range"
+                                type="range" min="1" max="30" step="1"
+                                value={config.minSlideDuration}
+                                style={rangeFill(config.minSlideDuration, 1, 30)}
+                                onChange={e => setConfig(prev => ({ ...prev, minSlideDuration: Number(e.target.value) }))}
+                                disabled={slidesDisabled}
+                                aria-label="Minimum duration between slides"
+                            />
                         </div>
-                    </label>
+                        <button
+                            type="button"
+                            className={`fx-action-row ${showMaskEditor ? 'active' : ''}`}
+                            onClick={() => setShowMaskEditor(!showMaskEditor)}
+                            disabled={!hasFile || slidesDisabled}
+                            aria-expanded={showMaskEditor}
+                        >
+                            <span className="fx-row-label">
+                                <span className="fx-row-label-icon"><Icon name="mask" size={14} /></span>
+                                Region mask
+                            </span>
+                            <span className="fx-row-trailing">
+                                {maskedCount > 0 ? (
+                                    <span className="fx-pill-badge">{maskedCount}/64</span>
+                                ) : (
+                                    <span className="fx-row-meta">{showMaskEditor ? 'Hide' : 'Edit'}</span>
+                                )}
+                                <Icon name="chevronRight" size={13} className={`fx-row-chev ${showMaskEditor ? 'open' : ''}`} />
+                            </span>
+                        </button>
+                    </div>
+                </div>
+
+                <div className={`fx-group ${!extractSlides ? 'fx-group-muted' : ''}`}>
+                    <div className="fx-group-title">Image Output</div>
+                    <div className="fx-group-card">
+                        <div className="fx-row">
+                            <span className="fx-row-label">Format</span>
+                            <Select
+                                value={config.imageFormat}
+                                options={IMAGE_FORMAT_OPTIONS}
+                                onChange={(val) => setConfig(prev => ({ ...prev, imageFormat: val }))}
+                                disabled={slidesDisabled}
+                                ariaLabel="Output image format"
+                            />
+                        </div>
+                        <div className="fx-row">
+                            <span className="fx-row-label">Max Width</span>
+                            <Select
+                                value={config.exportResolution}
+                                options={EXPORT_RESOLUTION_OPTIONS}
+                                onChange={(val) => setConfig(prev => ({ ...prev, exportResolution: val }))}
+                                disabled={slidesDisabled}
+                                ariaLabel="Output image max width"
+                            />
+                        </div>
+                        <div className="fx-row-stack">
+                            <div className="fx-row-head">
+                                <span className="fx-row-label">Quality</span>
+                                <span className="fx-row-meta">{Math.round(config.imageQuality * 100)}%</span>
+                            </div>
+                            <input
+                                className="fx-range"
+                                type="range" min="0.1" max="1.0" step="0.1"
+                                value={config.imageQuality}
+                                style={rangeFill(config.imageQuality, 0.1, 1.0)}
+                                onChange={e => setConfig(prev => ({ ...prev, imageQuality: Number(e.target.value) }))}
+                                disabled={slidesDisabled}
+                                aria-label="Encoded slide image quality"
+                            />
+                        </div>
+                    </div>
                 </div>
             </div>
-            
-            <div className="action-row" style={{ marginTop: '20px' }}>
-                {(!isExtracting && (slides.length > 0 || audioUrl)) ? (
-                    <button 
-                        className="btn-extract"
-                        onClick={resetApp}
-                        style={{ backgroundColor: '#2b2b2b', color: '#fff', border: '1px solid #444' }}
-                    >
-                        🔄 Extract Another Video
+
+            {/* Primary Action Footer — always visible on both desktop and mobile */}
+            <div className="fx-sidebar-actions">
+                {isExtracting ? (
+                    <button type="button" className="fx-btn danger full" onClick={stopExtraction}>
+                        <Icon name="stop" size={12} />
+                        Stop Extraction
                     </button>
+                ) : isComplete ? (
+                    <div className="fx-action-pair">
+                        <button
+                            type="button"
+                            className="fx-btn primary"
+                            onClick={startExtraction}
+                            disabled={!canStart}
+                        >
+                            <Icon name="play" size={13} />
+                            Re-run
+                        </button>
+                        <button type="button" className="fx-btn" onClick={resetApp}>
+                            <Icon name="refresh" size={14} />
+                            New Video
+                        </button>
+                    </div>
                 ) : (
-                    <button 
-                        className={`btn-extract ${isExtracting ? 'extracting' : ''}`}
+                    <button
+                        type="button"
+                        className="fx-btn primary"
                         onClick={startExtraction}
-                        disabled={isExtracting}
+                        disabled={!canStart}
                     >
-                        {isExtracting ? 'Processing...' : '▶ Start Extraction'}
+                        <Icon name="play" size={13} />
+                        {isIngesting ? 'Preparing video...' : 'Start Extraction'}
                     </button>
                 )}
+                {hasFile && noOutputSelected && !isBusy && (
+                    <p className="fx-helper-hint">Enable Audio track or Slides to extract.</p>
+                )}
             </div>
-        </>
+        </div>
     );
-};
+});
 
 export default ConfigPanel;

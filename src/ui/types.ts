@@ -14,6 +14,8 @@ export interface DeviceCapabilities {
 }
 
 export type SlideIndexEntry = {
+    id: number;
+    batchIndex: number;
     offset: number;
     length: number;
     time: string;
@@ -25,8 +27,9 @@ export interface ExtractionConfig {
     sampleFps: number;
     sensitivity: number;
     minSlideDuration: number;
-    useDeferredEmit: boolean;
     imageQuality: number;
     imageFormat: 'webp' | 'jpeg';
     exportResolution: number;
 }
+
+export type GalleryDensity = 'compact' | 'comfortable' | 'large';
