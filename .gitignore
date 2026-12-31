@@ -37,3 +37,9 @@ wasm-extractor/pkg/
 # FFmpeg WASM Demuxer Build Artifacts
 ffmpeg-wasm-demuxer/target/
 ffmpeg-wasm-demuxer/ffmpeg_build/
+
+# TypeScript build cache
+*.tsbuildinfo
+
+# Local test videos & cached frame dumps
+test-cases/

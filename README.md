@@ -351,6 +351,8 @@ npm run build:wasm
 
 Released under the [MIT License](LICENSE).
 
+The bundled `ffmpeg-wasm-demuxer` statically links FFmpeg 8.1 under the **LGPL v2.1 or later**. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for source links and relinking instructions.
+
 ---
 
 Built by [Mohd Moazzam](https://github.com/mm541)

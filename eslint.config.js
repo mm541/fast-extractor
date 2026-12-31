@@ -6,7 +6,16 @@ import tseslint from 'typescript-eslint'
 import { defineConfig, globalIgnores } from 'eslint/config'
 
 export default defineConfig([
-  globalIgnores(['dist']),
+  globalIgnores([
+    'dist',
+    'src/engine/wasm',
+    'wasm-extractor/pkg',
+    'wasm-extractor/target',
+    'ffmpeg-wasm-demuxer/pkg',
+    'ffmpeg-wasm-demuxer/dist',
+    'ffmpeg-wasm-demuxer/ffmpeg_build',
+    'test-cases',
+  ]),
   {
     files: ['**/*.{ts,tsx}'],
     extends: [
