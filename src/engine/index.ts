@@ -25,6 +25,8 @@ export type {
   AudioManifest,
   SlideEvent,
   ProgressEvent,
+  IngestedFile,
+  ExtractionMetrics,
 } from './types';
 
 // ─── Configuration & Browser Support ───

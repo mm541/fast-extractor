@@ -17,10 +17,10 @@
  *     demuxer.destroy() at the end. No GC surprises.
  *
  * USAGE:
- *   import { FFmpegDemuxer } from './index';
+ *   import { FFmpegDemuxer, createSyncHandleSource } from './index';
  *
  *   const demuxer = await FFmpegDemuxer.create(createDemuxerModule);
- *   await demuxer.open(syncAccessHandle, fileSize);
+ *   demuxer.open(createSyncHandleSource(syncAccessHandle, fileSize));
  *
  *   const videoConfig = demuxer.getVideoDecoderConfig();
  *   const audioInfo   = demuxer.getAudioStreamInfo();
@@ -65,13 +65,13 @@ import { buildVideoDecoderConfig, type FFmpegStreamInfo, type CodecBuildResult }
 
 export interface EmscriptenModule {
   wasmMemory: WebAssembly.Memory;
-  ccall: (ident: string, returnType: string, argTypes: string[], args: any[]) => any;
-  addFunction: (fn: Function, sig: string) => number;
+  ccall: (ident: string, returnType: string, argTypes: string[], args: unknown[]) => unknown;
+  addFunction: (fn: (...args: never[]) => unknown, sig: string) => number;
   removeFunction: (ptr: number) => void;
   UTF8ToString: (ptr: number) => string;
 }
 
-export type ModuleFactory = (opts?: Record<string, any>) => Promise<EmscriptenModule>;
+export type ModuleFactory = (opts?: Record<string, unknown>) => Promise<EmscriptenModule>;
 
 // ─── C Struct Offsets ────────────────────────────────────────────────────────
 // These MUST match the C struct layouts in demuxer.c exactly.
@@ -119,6 +119,8 @@ const PACKET = {
 } as const;
 
 const AVSEEK_SIZE = 0x10000;
+const AVSEEK_FORCE = 0x20000;
+const AV_NOPTS_VALUE = -(1n << 63n);
 
 // ─── Public Types ────────────────────────────────────────────────────────────
 
@@ -182,7 +184,7 @@ export interface IOSource {
   readonly size: number;
   /** Read up to `length` bytes at the given byte offset into `target`.
    *  `target` is a view into WASM memory — write directly into it.
-   *  Returns the number of bytes actually read, or -1 on error. */
+   *  Returns the number of bytes actually read, `0` on EOF, or `-1` on error. */
   read(target: Uint8Array, offset: number, length: number): number;
 }
 
@@ -196,11 +198,11 @@ export interface IOSource {
 export function createSyncHandleSource(handle: FileSystemSyncAccessHandle, fileSize: number): IOSource {
   return {
     size: fileSize,
-    read(target: Uint8Array, offset: number, _length: number): number {
+    read(target: Uint8Array, offset: number): number {
       // SyncAccessHandle.read() accepts a BufferSource and an options object.
       // We pass the WASM memory view directly — OPFS writes into it. Zero copies.
-      const bytesRead = handle.read(target, { at: offset });
-      return bytesRead === 0 ? -1 : bytesRead;
+      // Return 0 on EOF so demuxer.c maps it to AVERROR_EOF (not AVERROR(EIO)).
+      return handle.read(target, { at: offset });
     },
   };
 }
@@ -219,7 +221,7 @@ export function createBlobSource(buffer: ArrayBuffer): IOSource {
     read(target: Uint8Array, offset: number, length: number): number {
       const end = Math.min(offset + length, bytes.length);
       const slice = bytes.subarray(offset, end);
-      if (slice.length === 0) return -1;
+      if (slice.length === 0) return 0; // EOF → AVERROR_EOF
       target.set(slice);
       return slice.length;
     },
@@ -260,7 +262,7 @@ export class FFmpegDemuxer {
     const debugRef = { enabled: false };
     const Module = await factory({
       print: () => {},
-      printErr: (...args: any[]) => {
+      printErr: (...args: unknown[]) => {
         if (debugRef.enabled) console.warn('[FFmpeg]', ...args);
       },
     });
@@ -289,32 +291,43 @@ export class FFmpegDemuxer {
 
     // Register JS read callback → Emscripten function table
     const readCb = (bufPtr: number, bufSize: number): number => {
-      if (!this.ioSource) return -1;
-      const view = new Uint8Array(M.wasmMemory.buffer, bufPtr, bufSize);
-      const bytesRead = this.ioSource.read(view, this.ioOffset, bufSize);
-      if (bytesRead > 0) this.ioOffset += bytesRead;
-      return bytesRead;
+      try {
+        if (!this.ioSource || bufSize < 0) return -1;
+        const view = new Uint8Array(M.wasmMemory.buffer, bufPtr >>> 0, bufSize);
+        const bytesRead = this.ioSource.read(view, this.ioOffset, bufSize);
+        if (bytesRead > 0) this.ioOffset += bytesRead;
+        return bytesRead;
+      } catch {
+        return -1;
+      }
     };
 
     // Register JS seek callback → Emscripten function table
     const seekCb = (offset: bigint, whence: number): bigint => {
-      if (!this.ioSource) return -1n;
-      let newPos: number;
+      try {
+        if (!this.ioSource) return -1n;
+        const baseWhence = whence & ~AVSEEK_FORCE;
+        let newPos: number;
 
-      if (whence === AVSEEK_SIZE) {
-        newPos = this.ioSource.size;
-      } else {
-        const offsetNum = Number(offset);
-        switch (whence) {
-          case 0: newPos = offsetNum; break;                        // SEEK_SET
-          case 1: newPos = this.ioOffset + offsetNum; break;        // SEEK_CUR
-          case 2: newPos = this.ioSource.size + offsetNum; break;   // SEEK_END
-          default: return -1n;
+        if (baseWhence === AVSEEK_SIZE) {
+          newPos = this.ioSource.size;
+        } else {
+          const offsetNum = Number(offset);
+          if (!Number.isFinite(offsetNum)) return -1n;
+          switch (baseWhence) {
+            case 0: newPos = offsetNum; break;                        // SEEK_SET
+            case 1: newPos = this.ioOffset + offsetNum; break;        // SEEK_CUR
+            case 2: newPos = this.ioSource.size + offsetNum; break;   // SEEK_END
+            default: return -1n;
+          }
+          if (!Number.isFinite(newPos) || newPos < 0) return -1n;
+          this.ioOffset = newPos;
         }
-        this.ioOffset = newPos;
-      }
 
-      return BigInt(newPos);
+        return BigInt(Math.trunc(newPos));
+      } catch {
+        return -1n;
+      }
     };
 
     this.readFnPtr = M.addFunction(readCb, 'iii');
@@ -329,14 +342,14 @@ export class FFmpegDemuxer {
       'wasm_demuxer_new', 'number',
       ['number', 'number', 'number', 'number'],
       [this.readFnPtr, this.seekFnPtr, bufferSize, debugMode]
-    );
+    ) as number;
     if (this.demuxerPtr === 0) {
       this._cleanupCallbacks();
       throw new Error('Failed to allocate FFmpeg demuxer');
     }
 
     // Open the container (probe format, find streams)
-    const ret = M.ccall('wasm_demuxer_init', 'number', ['number'], [this.demuxerPtr]);
+    const ret = M.ccall('wasm_demuxer_init', 'number', ['number'], [this.demuxerPtr]) as number;
     if (ret < 0) {
       const err = this._getLastError();
       this.destroy();
@@ -344,8 +357,8 @@ export class FFmpegDemuxer {
     }
 
     // Cache container metadata
-    this._duration = M.ccall('wasm_demuxer_get_duration', 'number', ['number'], [this.demuxerPtr]);
-    this._streamCount = M.ccall('wasm_demuxer_get_stream_count', 'number', ['number'], [this.demuxerPtr]);
+    this._duration = M.ccall('wasm_demuxer_get_duration', 'number', ['number'], [this.demuxerPtr]) as number;
+    this._streamCount = M.ccall('wasm_demuxer_get_stream_count', 'number', ['number'], [this.demuxerPtr]) as number;
 
     // Discover streams
     this._discoverStreams();
@@ -411,7 +424,7 @@ export class FFmpegDemuxer {
       'wasm_demuxer_get_stream_info', 'number',
       ['number', 'number'],
       [this.demuxerPtr, index]
-    );
+    ) as number;
     if (ptr === 0) return null;
     const info = this._readStreamInfo(ptr);
     this.Module.ccall('wasm_demuxer_free_stream_info', 'void', ['number'], [ptr]);
@@ -459,7 +472,7 @@ export class FFmpegDemuxer {
       'wasm_demuxer_read_c_packet', 'number',
       ['number'],
       [this.demuxerPtr]
-    );
+    ) as number;
 
     if (pktPtr === 0) {
       // Check if it's a real error or just EOF
@@ -486,13 +499,19 @@ export class FFmpegDemuxer {
    * @param timestampInTimebase - Target timestamp in the stream's timebase units
    * @throws Error if seek fails
    */
-  seek(streamIndex: number, timestampInTimebase: number): void {
+  seek(streamIndex: number, timestampInTimebase: number | bigint): void {
     this._assertOpen();
+    if (typeof timestampInTimebase === 'number' && !Number.isFinite(timestampInTimebase)) {
+      throw new Error('Invalid seek timestamp');
+    }
+    const tsBig = typeof timestampInTimebase === 'bigint'
+      ? timestampInTimebase
+      : BigInt(Math.trunc(timestampInTimebase));
     const ret = this.Module.ccall(
       'wasm_demuxer_seek', 'number',
       ['number', 'number', 'number'],
-      [this.demuxerPtr, streamIndex, BigInt(timestampInTimebase)]
-    );
+      [this.demuxerPtr, streamIndex, tsBig]
+    ) as number;
     if (ret < 0) {
       const err = this._getLastError();
       throw new Error(`Seek failed: ${err || 'unknown error'} (code ${ret})`);
@@ -505,7 +524,11 @@ export class FFmpegDemuxer {
    */
   seekToTime(seconds: number): void {
     if (this._videoStreamIndex < 0) throw new Error('No video stream');
+    if (!Number.isFinite(seconds) || seconds < 0) throw new Error('Invalid seek time');
     const info = this._videoInfo!;
+    if (info.timeBaseNum <= 0 || info.timeBaseDen <= 0) {
+      throw new Error('Invalid video stream timebase');
+    }
     const ts = Math.floor(seconds * info.timeBaseDen / info.timeBaseNum);
     this.seek(this._videoStreamIndex, ts);
   }
@@ -523,7 +546,7 @@ export class FFmpegDemuxer {
       'wasm_demuxer_get_last_error', 'number',
       ['number'],
       [this.demuxerPtr]
-    );
+    ) as number;
     return ptr ? this.Module.UTF8ToString(ptr) : '';
   }
 
@@ -546,7 +569,7 @@ export class FFmpegDemuxer {
     const M = this.Module;
 
     // Video
-    const vPtr = M.ccall('wasm_demuxer_get_video_info', 'number', ['number'], [this.demuxerPtr]);
+    const vPtr = M.ccall('wasm_demuxer_get_video_info', 'number', ['number'], [this.demuxerPtr]) as number;
     if (vPtr !== 0) {
       this._videoInfo = this._readStreamInfo(vPtr);
       this._videoStreamIndex = this._videoInfo.streamIndex;
@@ -554,7 +577,7 @@ export class FFmpegDemuxer {
     }
 
     // Audio
-    const aPtr = M.ccall('wasm_demuxer_get_audio_info', 'number', ['number'], [this.demuxerPtr]);
+    const aPtr = M.ccall('wasm_demuxer_get_audio_info', 'number', ['number'], [this.demuxerPtr]) as number;
     if (aPtr !== 0) {
       this._audioInfo = this._readStreamInfo(aPtr);
       this._audioStreamIndex = this._audioInfo.streamIndex;
@@ -567,11 +590,12 @@ export class FFmpegDemuxer {
    * Extradata is COPIED out because the struct is freed immediately after.
    */
   private _readStreamInfo(ptr: number): StreamInfo {
+    const uPtr = ptr >>> 0;
     const h = new Int32Array(this.Module.wasmMemory.buffer);
-    const base = ptr / 4;
+    const base = uPtr / 4;
 
     const streamIndex   = h[base + STREAM_INFO.stream_index / 4];
-    const extradataPtr  = h[base + STREAM_INFO.extradata / 4];
+    const extradataPtr  = h[base + STREAM_INFO.extradata / 4] >>> 0;
     const extradataSize = h[base + STREAM_INFO.extradata_size / 4];
     const codecId       = h[base + STREAM_INFO.codec_id / 4];
     const timeBaseNum   = h[base + STREAM_INFO.time_base_num / 4];
@@ -584,7 +608,7 @@ export class FFmpegDemuxer {
     const codecTypeRaw  = h[base + STREAM_INFO.codec_type / 4];
 
     const f64 = new Float64Array(this.Module.wasmMemory.buffer);
-    const rotation = f64[(ptr / 8) + STREAM_INFO.rotation_f64_idx];
+    const rotation = f64[(uPtr / 8) + STREAM_INFO.rotation_f64_idx];
 
     // Copy extradata out of WASM — this pointer becomes invalid after free_stream_info.
     // NOTE: This extradata points into AVStream->codecpar->extradata, which is owned
@@ -630,13 +654,14 @@ export class FFmpegDemuxer {
    */
   private _wrapPacket(pktPtr: number): DemuxerPacket {
     const M = this.Module;
+    const uPtr = pktPtr >>> 0;
     const h32 = new Int32Array(M.wasmMemory.buffer);
     const h64 = new BigInt64Array(M.wasmMemory.buffer);
 
-    const base32 = pktPtr / 4;
-    const base64 = pktPtr / 8;
+    const base32 = uPtr / 4;
+    const base64 = uPtr / 8;
 
-    const dataPtr     = h32[base32 + PACKET.data / 4];
+    const dataPtr     = h32[base32 + PACKET.data / 4] >>> 0;
     const size        = h32[base32 + PACKET.size / 4];
     const pts         = h64[base64 + PACKET.pts_i64_idx];
     const dts         = h64[base64 + PACKET.dts_i64_idx];
@@ -645,23 +670,28 @@ export class FFmpegDemuxer {
     const streamIndex = h32[base32 + PACKET.stream_index / 4];
 
     // Zero-copy view into WASM linear memory
-    const data = new Uint8Array(M.wasmMemory.buffer, dataPtr, size);
+    const data = size > 0 && dataPtr !== 0
+      ? new Uint8Array(M.wasmMemory.buffer, dataPtr, size)
+      : new Uint8Array(0);
+
+    // Resolve missing PTS safely (AV_NOPTS_VALUE) by falling back to DTS, then 0.
+    const validPts = pts !== AV_NOPTS_VALUE ? pts : (dts !== AV_NOPTS_VALUE ? dts : 0n);
+    const validDur = duration !== AV_NOPTS_VALUE && duration > 0n ? duration : 0n;
 
     // Compute PTS and duration in microseconds for WebCodecs compatibility.
-    // We need the stream's timebase for this. Look up from cached info.
     let ptsUs: number;
     let durationUs: number;
-    if (streamIndex === this._videoStreamIndex && this._videoInfo) {
-      const tb = this._videoInfo.timeBaseNum / this._videoInfo.timeBaseDen * 1e6;
-      ptsUs = Number(pts) * tb;
-      durationUs = Number(duration) * tb;
-    } else if (streamIndex === this._audioStreamIndex && this._audioInfo) {
-      const tb = this._audioInfo.timeBaseNum / this._audioInfo.timeBaseDen * 1e6;
-      ptsUs = Number(pts) * tb;
-      durationUs = Number(duration) * tb;
+    if (streamIndex === this._videoStreamIndex && this._videoInfo && this._videoInfo.timeBaseDen > 0) {
+      const tb = (this._videoInfo.timeBaseNum / this._videoInfo.timeBaseDen) * 1e6;
+      ptsUs = Math.round(Number(validPts) * tb);
+      durationUs = Math.round(Number(validDur) * tb);
+    } else if (streamIndex === this._audioStreamIndex && this._audioInfo && this._audioInfo.timeBaseDen > 0) {
+      const tb = (this._audioInfo.timeBaseNum / this._audioInfo.timeBaseDen) * 1e6;
+      ptsUs = Math.round(Number(validPts) * tb);
+      durationUs = Math.round(Number(validDur) * tb);
     } else {
-      ptsUs = Number(pts); // fallback: raw value
-      durationUs = Number(duration);
+      ptsUs = Math.round(Number(validPts));
+      durationUs = Math.round(Number(validDur));
     }
 
     let freed = false;
@@ -679,7 +709,7 @@ export class FFmpegDemuxer {
       free() {
         if (freed) return;
         freed = true;
-        M.ccall('wasm_demuxer_free_c_packet', 'void', ['number'], [pktPtr]);
+        M.ccall('wasm_demuxer_free_c_packet', 'void', ['number'], [uPtr]);
       },
     };
   }

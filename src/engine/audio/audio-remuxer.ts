@@ -42,6 +42,9 @@
  * License: MIT
  */
 
+import type { AudioManifest } from '../types';
+export type { AudioManifest };
+
 // ─── FFmpeg Audio Codec IDs (stable, from libavcodec/codec_id.h) ─────────
 
 export const AV_CODEC_ID_MP3    = 86017;
@@ -65,19 +68,6 @@ export interface AudioRemuxerOptions {
   duration: number;
   /** Stream serial number for OGG pages (default: 1) */
   serialNumber?: number;
-}
-
-export interface AudioManifest {
-  codec: string;
-  extension: string;
-  mime: string;
-  sample_rate: number;
-  channels: number;
-  duration_sec: number;
-  total_bytes: number;
-  pre_roll_ms: number;
-  init_segments: string[];
-  byte_index: number[];
 }
 
 // ─── OGG CRC32 Table (computed once at module load) ──────────────────────
@@ -131,7 +121,9 @@ function writeOggPage(
   isEos: boolean,
 ): number {
   const total = payload.length;
-  const pageCount = total === 0 ? 1 : Math.ceil(total / OGG_MAX_PAGE_PAYLOAD);
+  // Exact multiples of 65,025 bytes require an extra 0-byte continuation page (RFC 3533)
+  // so numSegments never overflows 1 byte (256 -> 0).
+  const pageCount = Math.floor(total / OGG_MAX_PAGE_PAYLOAD) + 1;
   let payloadOffset = 0;
 
   for (let pageIdx = 0; pageIdx < pageCount; pageIdx++) {
@@ -181,7 +173,7 @@ function writeOggPage(
     buf[offset++] = 0; buf[offset++] = 0;
     buf[offset++] = 0; buf[offset++] = 0;
 
-    // Segment table
+    // Segment table (always 1..=255 entries because isLastPage has chunkLen < OGG_MAX_PAGE_PAYLOAD)
     const fullSegments = Math.floor(chunkLen / 255);
     const remainder = chunkLen % 255;
     let numSegments: number;
@@ -230,20 +222,44 @@ function getAacSampleRateIndex(sampleRate: number): number {
     case 24000: return 6;   case 22050: return 7;
     case 16000: return 8;   case 12000: return 9;
     case 11025: return 10;  case  8000: return 11;
+    case  7350: return 12;
     default:    return 4; // default to 44100
+  }
+}
+
+/** Parse MPEG-4 AudioSpecificConfig Audio Object Type into 2-bit ADTS profile (AOT - 1). */
+function getAacProfile(extradata: Uint8Array | null): number {
+  if (!extradata || extradata.length === 0) return 1; // AAC-LC
+  const aot = (extradata[0] >>> 3) & 0x1F;
+  switch (aot) {
+    case 1: return 0; // AAC Main
+    case 2: return 1; // AAC-LC
+    case 3: return 2; // AAC-SSR
+    case 4: return 3; // AAC-LTP
+    case 5:
+    case 29: return 1; // HE-AAC / HE-AACv2 (signaled as AAC-LC in ADTS)
+    default: return 1;
   }
 }
 
 /**
  * Build a 7-byte ADTS header for a single AAC Access Unit.
- * Layout: MPEG-4 AAC-LC, no CRC.
+ * Layout: MPEG-4, no CRC.
  */
-function writeAdtsHeader(buf: Uint8Array, offset: number, packetLen: number, srIdx: number, channels: number): number {
+function writeAdtsHeader(
+  buf: Uint8Array,
+  offset: number,
+  packetLen: number,
+  profile: number,
+  srIdx: number,
+  channels: number,
+): number {
   const frameLen = packetLen + 7;
+  const adtsChannels = channels === 8 ? 7 : Math.max(0, Math.min(channels, 7));
   buf[offset]     = 0xFF;
   buf[offset + 1] = 0xF1;
-  buf[offset + 2] = (1 << 6) | (srIdx << 2) | (channels >> 2);
-  buf[offset + 3] = ((channels & 3) << 6) | ((frameLen >> 11) & 0x03);
+  buf[offset + 2] = ((profile & 0x03) << 6) | (srIdx << 2) | (adtsChannels >> 2);
+  buf[offset + 3] = ((adtsChannels & 3) << 6) | ((frameLen >> 11) & 0x03);
   buf[offset + 4] = (frameLen >> 3) & 0xFF;
   buf[offset + 5] = ((frameLen & 7) << 5) | 0x1F;
   buf[offset + 6] = 0xFC;
@@ -269,6 +285,7 @@ export class AudioRemuxer {
 
   // AAC-specific
   private readonly aacSrIdx: number;
+  private readonly aacProfile: number;
 
   // Pre-allocated output buffer (1MB default, grown if needed)
   private buffer: Uint8Array;
@@ -280,6 +297,7 @@ export class AudioRemuxer {
 
   // Manifest state (null = disabled, zero cost)
   private readonly byteIndex: number[] | null;
+  private readonly maxManifestSec: number;
   private bytesWritten: number;
   private lastIndexedSec: number;
   private readonly initSegments: string[];
@@ -308,6 +326,7 @@ export class AudioRemuxer {
     this.channels = channels;
     this.serialNumber = options.serialNumber ?? 1;
     this.aacSrIdx = getAacSampleRateIndex(sampleRate);
+    this.aacProfile = getAacProfile(extradata);
 
     // Pre-allocate output buffer (1MB)
     this.buffer = new Uint8Array(1024 * 1024);
@@ -321,6 +340,7 @@ export class AudioRemuxer {
     this.initSegments = [];
     this.bytesWritten = 0;
     this.lastIndexedSec = 0;
+    this.maxManifestSec = Math.max((options.duration > 0 ? Math.ceil(options.duration) : 0) + 3600, 86400);
 
     if (options.buildManifest) {
       const cap = options.duration > 0 ? Math.ceil(options.duration) + 1 : 64;
@@ -329,10 +349,16 @@ export class AudioRemuxer {
       this.byteIndex = null;
     }
 
-    // Write OGG init pages for Opus/Vorbis
-    if (this.codec === AudioCodec.Opus && extradata && extradata.length > 0) {
+    // Write OGG init pages for Opus/Vorbis (fail loudly if headers are missing/invalid)
+    if (this.codec === AudioCodec.Opus) {
+      if (!extradata || extradata.length < 19) {
+        throw new Error('Opus stream is missing valid OpusHead extradata (expected >= 19 bytes).');
+      }
       this._writeOpusInitPages(extradata);
-    } else if (this.codec === AudioCodec.Vorbis && extradata && extradata.length > 0) {
+    } else if (this.codec === AudioCodec.Vorbis) {
+      if (!extradata || extradata.length === 0 || extradata[0] !== 2) {
+        throw new Error('Vorbis stream is missing valid Xiph-laced header extradata.');
+      }
       this._writeVorbisInitPages(extradata);
     }
 
@@ -390,7 +416,9 @@ export class AudioRemuxer {
       if (b < 255) break;
     }
 
-    if (pos + len1 + len2 > extradata.length) return;
+    if (pos + len1 + len2 > extradata.length) {
+      throw new Error('Vorbis header extradata is truncated.');
+    }
 
     const h1 = extradata.subarray(pos, pos + len1);
     const h2 = extradata.subarray(pos + len1, pos + len1 + len2);
@@ -428,14 +456,15 @@ export class AudioRemuxer {
    * the accumulated data. This matches the Rust `pull_chunk(max_bytes)`
    * pattern and minimizes cross-thread postMessage overhead.
    *
-   * @param data  — Raw codec packet bytes (from DemuxerPacket.data)
-   * @param ptsUs — Presentation timestamp in microseconds
+   * @param data       — Raw codec packet bytes (from DemuxerPacket.data)
+   * @param ptsUs      — Presentation timestamp in microseconds
+   * @param durationUs — Packet duration in microseconds (optional; used for accurate OGG granule_pos)
    */
-  feedPacket(data: Uint8Array, ptsUs: number): void {
+  feedPacket(data: Uint8Array, ptsUs: number, durationUs: number = 0): void {
     // Ensure buffer is large enough for this packet + framing overhead.
     // OGG overhead per page: 27 (header) + 255 (segment table) = 282 bytes.
-    // Large packets (>65025 bytes) span multiple continuation pages.
-    const oggPages = Math.max(1, Math.ceil(data.length / 65025));
+    // Exact multiples of 65,025 bytes require an extra 0-byte terminator page.
+    const oggPages = Math.floor(data.length / OGG_MAX_PAGE_PAYLOAD) + 1;
     const overhead = this.codec === AudioCodec.Aac ? 7
       : this.codec === AudioCodec.Mp3 ? 0
       : oggPages * 282;
@@ -449,11 +478,29 @@ export class AudioRemuxer {
     const framedStart = this.offset;
 
     switch (this.codec) {
-      case AudioCodec.Aac:
-        this.offset = writeAdtsHeader(this.buffer, this.offset, data.length, this.aacSrIdx, this.channels);
-        this.buffer.set(data, this.offset);
-        this.offset += data.length;
+      case AudioCodec.Aac: {
+        // Avoid double-wrapping already-ADTS AAC packets (e.g. from MPEG-TS / raw .aac).
+        const isAlreadyAdts =
+          data.length >= 7 &&
+          data[0] === 0xFF &&
+          (data[1] & 0xF0) === 0xF0 &&
+          (((data[3] & 0x03) << 11) | (data[4] << 3) | ((data[5] & 0xE0) >>> 5)) === data.length;
+        if (isAlreadyAdts) {
+          this.buffer.set(data, this.offset);
+          this.offset += data.length;
+        } else {
+          if (data.length + 7 > 8191) {
+            throw new Error(`AAC packet too large for ADTS 13-bit frame length (${data.length + 7} bytes > 8191).`);
+          }
+          this.offset = writeAdtsHeader(
+            this.buffer, this.offset, data.length,
+            this.aacProfile, this.aacSrIdx, this.channels,
+          );
+          this.buffer.set(data, this.offset);
+          this.offset += data.length;
+        }
         break;
+      }
 
       case AudioCodec.Mp3:
         // MP3 frames are self-framing (sync word 0xFFE/0xFFF). Direct passthrough.
@@ -463,11 +510,21 @@ export class AudioRemuxer {
 
       case AudioCodec.Opus:
       case AudioCodec.Vorbis: {
-        // Calculate granule_pos in PCM samples.
+        // Calculate ending granule_pos in PCM samples (RFC 3533).
         // Opus: always 48000 Hz regardless of container sample rate.
         // Vorbis: uses the original track sample rate.
         const targetSr = this.codec === AudioCodec.Opus ? 48000 : this.sampleRate;
-        const pcmSamples = BigInt(Math.round((ptsUs / 1_000_000) * targetSr));
+        const durUs = Number.isFinite(durationUs) && durationUs > 0 ? durationUs : 0;
+        let pcmSamples: bigint;
+        if (Number.isFinite(ptsUs) && ptsUs >= -60_000_000) {
+          const endUs = ptsUs + durUs;
+          pcmSamples = BigInt(Math.max(0, Math.round((endUs / 1_000_000) * targetSr)));
+        } else {
+          pcmSamples = this.lastGranulePos + BigInt(Math.round((durUs / 1_000_000) * targetSr));
+        }
+        if (pcmSamples < this.lastGranulePos) {
+          pcmSamples = this.lastGranulePos;
+        }
         this.lastGranulePos = pcmSamples;
 
         this.offset = writeOggPage(
@@ -479,16 +536,18 @@ export class AudioRemuxer {
       }
     }
 
-    // Update manifest byte index
+    // Update manifest byte index (guarded against negative/NaN/wildly corrupt PTS)
     const framedSize = this.offset - framedStart;
-    if (this.byteIndex !== null) {
+    if (this.byteIndex !== null && Number.isFinite(ptsUs) && ptsUs >= 0) {
       const currentSec = Math.floor(ptsUs / 1_000_000);
-      while (this.lastIndexedSec < currentSec) {
-        this.lastIndexedSec++;
-        if (this.lastIndexedSec >= this.byteIndex.length) {
-          this.byteIndex.push(this.bytesWritten);
-        } else {
-          this.byteIndex[this.lastIndexedSec] = this.bytesWritten;
+      if (currentSec <= this.maxManifestSec) {
+        while (this.lastIndexedSec < currentSec) {
+          this.lastIndexedSec++;
+          if (this.lastIndexedSec >= this.byteIndex.length) {
+            this.byteIndex.push(this.bytesWritten);
+          } else {
+            this.byteIndex[this.lastIndexedSec] = this.bytesWritten;
+          }
         }
       }
     }

@@ -2,60 +2,13 @@
  * ============================================================================
  * FastExtractor.ts — Public Library API
  * ============================================================================
- * 
- * ⚠️ ARCHITECTURE NOTE: WORKER-SIDE BACKPRESSURE
- * As of the ffmpeg-wasm-demuxer migration, ALL demuxing and backpressure
- * logic lives inside the Worker thread. The main thread no longer reads
- * video packets or manages cross-thread flow control (unackedChunks).
- * Backpressure is handled by `await slideExtractor.feedChunk()` inside
- * the Worker's EXTRACT_VIDEO handler, which naturally pauses the demuxer
- * when the hardware decoder queue is full.
  *
- * ============================================================================
- *
- * This is the clean, consumer-facing API that wraps the raw Worker internals.
- * It exposes a single class with a single method:
- *
- *   const extractor = new FastExtractor({ mode: 'turbo' });
- *   const stream = extractor.extract(videoFile);
- *
- *   // Option 1: Async iteration
- *   for await (const event of stream) { ... }
- *
- *   // Option 2: Pipe-based composition
- *   stream.pipeThrough(ocrTransform).pipeTo(uploadSink);
- *
- *   // Option 3: Manual reader
- *   const reader = stream.getReader();
- *   while (true) { const { done, value } = await reader.read(); ... }
- *
- * INTERNAL ARCHITECTURE:
- *   This file does NOT contain any extraction logic. It is a thin adapter
- *   that translates raw Worker postMessage events into a typed ReadableStream.
- *
- *   FastExtractor.extract(file)
- *     → creates Worker
- *     → sends CONFIG → INIT → START_INGEST handshake
- *     → converts onmessage events → stream.enqueue(typed event)
- *     → maps worker errors → stream.error()
- *     → handles cancellation → worker.terminate()
- *
- * ⚠️ RULES FOR FUTURE DEVELOPERS:
- *   1. This file must NEVER import from worker.ts directly.
- *      It only references the Worker via Vite's ?worker import.
- *   2. The worker protocol (message types) is the contract.
- *      If you change message types in worker.ts, update the switch below.
- *   3. This file must have ZERO React dependencies.
- *      It is framework-agnostic — usable in React, Vue, Svelte, or vanilla JS.
- *   4. Do NOT add state or caching here. Each extract() call is independent.
+ * Thin consumer-facing adapter that wraps the Worker-based extraction engine
+ * in a typed ReadableStream (and optional callback helper).
  */
 
-// Vite handles worker bundling and asset URL resolution via these imports.
-// ?worker → creates a bundled Worker constructor
-// ?url    → returns a hashed asset URL (e.g. /assets/wasm-abc123.wasm)
 import MediaWorker from './worker?worker';
 
-// ─── Internal Imports ───
 import { ExtractorError } from './errors';
 import type { ExtractorErrorCode } from './errors';
 import type {
@@ -67,21 +20,16 @@ import type {
 } from './types';
 import { ingestFile, extractMedia, cleanupTempFile } from './pipeline';
 
-// ─── Main Class ───
+interface NavigatorWithMemory extends Navigator {
+  deviceMemory?: number;
+}
+
+interface OpfsDirectoryWithEntries extends FileSystemDirectoryHandle {
+  entries(): AsyncIterableIterator<[string, FileSystemHandle]>;
+}
 
 /**
- * FastExtractor — the public API for video/audio extraction.
- *
- * Usage:
- *   const extractor = new FastExtractor({ mode: 'turbo' });
- *   for await (const event of extractor.extract(file)) {
- *     switch (event.type) {
- *       case 'audio':      handleAudioChunk(event.chunk); break;
- *       case 'audio_done': finalizeAudio(event.fileName); break;
- *       case 'slide':      displaySlide(event.imageBuffer, event.timestamp); break;
- *       case 'progress':   updateUI(event.percent, event.message); break;
- *     }
- *   }
+ * FastExtractor — the public API for client-side video/audio extraction.
  */
 export class FastExtractor {
   private options: FastExtractorOptions;
@@ -94,13 +42,6 @@ export class FastExtractor {
 
   /**
    * Check if the current browser supports the extraction engine.
-   * Call this before creating an extractor to show appropriate UI.
-   *
-   * @example
-   * const support = await FastExtractor.checkBrowserSupport();
-   * if (!support.supported) {
-   *   alert(support.reason);
-   * }
    */
   static async checkBrowserSupport(): Promise<BrowserSupport> {
     const webCodecs = typeof VideoDecoder !== 'undefined';
@@ -114,7 +55,7 @@ export class FastExtractor {
     } catch { /* OPFS not available */ }
 
     const offscreenCanvas = typeof OffscreenCanvas !== 'undefined';
-    const deviceMemoryGb = (navigator as any).deviceMemory ?? null;
+    const deviceMemoryGb = (navigator as NavigatorWithMemory).deviceMemory ?? null;
     const hardwareConcurrency = navigator.hardwareConcurrency ?? 1;
     const webGpu = 'gpu' in navigator;
     const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
@@ -132,17 +73,12 @@ export class FastExtractor {
   }
 
   /**
-   * Statically ingests a video file into OPFS prior to extraction.
-   * This is extremely useful on Android to prevent SAF "File Access Expired" errors,
-   * as you can ingest the file immediately upon user selection.
-   * 
-   * @param file - The raw File object from the browser
-   * @param options - Callbacks and cancellation signals
-   * @returns An IngestedFile descriptor that can be passed directly to extract()
+   * Statically ingest a video file into OPFS prior to extraction.
+   * Prevents Android SAF "File Access Expired" errors by copying immediately.
    */
   static async ingest(
-    file: File, 
-    options?: { 
+    file: File,
+    options?: {
       onProgress?: (percent: number, message: string) => void;
       signal?: AbortSignal;
     }
@@ -151,7 +87,7 @@ export class FastExtractor {
     await ingestFile(file, tempFileName, (status, progress) => {
       options?.onProgress?.(progress, status);
     }, options?.signal);
-    
+
     return {
       type: 'ingested_file',
       opfsFileName: tempFileName,
@@ -162,14 +98,6 @@ export class FastExtractor {
 
   /**
    * Manually clean up OPFS temp files left from previous extractions.
-   * Only needed if you want to proactively free OPFS space.
-   * In the normal flow, pre-ingested files are cleaned up when the consumer
-   * calls resetApp / cleanupStorage, and direct File paths auto-clean.
-   * Safe to call at any time — it's a no-op if no temp files exist.
-   *
-   * @example
-   * // After you're done re-extracting with different settings:
-   * await FastExtractor.cleanupStorage();
    */
   static async cleanupStorage(): Promise<void> {
     if (!navigator.storage?.getDirectory) return;
@@ -182,15 +110,15 @@ export class FastExtractor {
         return; // folder doesn't exist — nothing to clean
       }
       const entries: string[] = [];
-      // @ts-ignore — OPFS entries()
-      for await (const [name] of (feDir as any).entries()) {
+      for await (const [name] of (feDir as OpfsDirectoryWithEntries).entries()) {
         entries.push(name);
       }
       await Promise.all(entries.map(async (name) => {
         try {
           if (navigator.locks) {
             await navigator.locks.request(
-              `fe_${name}`, { ifAvailable: true },
+              `fe_${name}`,
+              { ifAvailable: true },
               async (lock) => {
                 if (lock) await feDir.removeEntry(name);
               }
@@ -198,7 +126,9 @@ export class FastExtractor {
           } else {
             await feDir.removeEntry(name);
           }
-        } catch {}
+        } catch {
+          // Entry may already be removed or locked by another tab
+        }
       }));
     } catch (e) {
       console.warn('[FastExtractor] cleanupStorage failed:', e);
@@ -208,16 +138,8 @@ export class FastExtractor {
   /**
    * Extract audio and slides from a video file.
    * Returns a ReadableStream that emits ExtractorEvent objects.
-   *
-   * The stream completes when extraction is done.
-   * Cancel the stream (or use an AbortSignal) to stop extraction early.
-   *
-   * @param input - The video File object or a pre-ingested file descriptor
-   * @param signal - Optional AbortSignal for cancellation
    */
   extract(input: File | IngestedFile, signal?: AbortSignal): ReadableStream<ExtractorEvent> {
-    // Guard: if using a shared custom worker, prevent concurrent extractions
-    // that would corrupt the worker's module-scoped state (syncHandle, wasmBuffer, etc.)
     if (this._extracting && this.options.worker) {
       throw new ExtractorError(
         'ERR_WORKER_GENERIC',
@@ -226,31 +148,63 @@ export class FastExtractor {
     }
     this._extracting = true;
 
-    let worker: Worker | null = null;
-    let tempFileName: string = '';
+    const ownsWorker = !this.options.worker;
     const isPreIngested = 'type' in input && input.type === 'ingested_file';
+    let worker: Worker | null = null;
+    let tempFileName = '';
+    let settled = false;
+    let cleanedTemp = false;
+    let onAbort: (() => void) | null = null;
+    let releaseLock = () => {};
+    const lockHeld = new Promise<void>(resolve => {
+      releaseLock = resolve;
+    });
+
+    const cleanupResources = (terminateOwnedWorker: boolean) => {
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+        onAbort = null;
+      }
+      if (worker) {
+        worker.onmessage = null;
+        worker.onerror = null;
+        worker.onmessageerror = null;
+        if (ownsWorker && terminateOwnedWorker) {
+          worker.terminate();
+        }
+        worker = null;
+      }
+      this._extracting = false;
+      releaseLock();
+      if (!isPreIngested && tempFileName && !cleanedTemp) {
+        cleanedTemp = true;
+        cleanupTempFile(tempFileName).catch(() => {});
+      }
+    };
 
     const stream = new ReadableStream<ExtractorEvent>({
       start: async (controller) => {
+        if (signal?.aborted) {
+          settled = true;
+          cleanupResources(false);
+          controller.close();
+          return;
+        }
+
         try {
-          // 1. Create worker instantly
           worker = this.options.worker ?? new MediaWorker();
 
-          // 2. Handle abort signal
           if (signal) {
-            signal.addEventListener('abort', () => {
-              this._extracting = false;
-              worker?.terminate();
-              worker = null;
+            onAbort = () => {
+              if (settled) return;
+              settled = true;
+              cleanupResources(true);
               try { controller.close(); } catch { /* stream already closed/errored */ }
-              // Clean up OPFS temp file if we created it (direct File path)
-              if (!isPreIngested && tempFileName) {
-                cleanupTempFile(tempFileName).catch(() => {});
-              }
-            }, { once: true });
+            };
+            signal.addEventListener('abort', onAbort, { once: true });
           }
 
-          // 3. Configure — forward only detection & image output options to worker
+          // Configure — forward detection, image output, and optional wasmUrl to worker
           const detectionConfig: Record<string, unknown> = {
             mode: this.options.mode ?? 'turbo',
           };
@@ -258,11 +212,11 @@ export class FastExtractor {
             'sampleFps',
             'sensitivity',
             'minSlideDuration',
-            'useDeferredEmit',
             'ignoreMask',
             'imageQuality',
             'imageFormat',
             'exportResolution',
+            'wasmUrl',
           ] as const;
           for (const key of forwardedKeys) {
             if (this.options[key] !== undefined) {
@@ -275,9 +229,9 @@ export class FastExtractor {
             config: detectionConfig,
           });
 
-          // 4. Wire up message → stream translation
           const debugMode = this.options.debug ?? false;
           worker.onmessage = (e: MessageEvent) => {
+            if (settled) return;
             const { type } = e.data;
 
             if (debugMode) {
@@ -320,7 +274,7 @@ export class FastExtractor {
                   break;
 
                 case 'ALL_DONE':
-                  // Emit final progress with metrics if available
+                  settled = true;
                   if (e.data.metrics) {
                     controller.enqueue({
                       type: 'progress',
@@ -329,128 +283,108 @@ export class FastExtractor {
                       metrics: e.data.metrics,
                     });
                   }
-                  this._extracting = false;
-                  if (!this.options.worker) worker?.terminate();
-                  worker = null;
+                  cleanupResources(true);
                   controller.close();
-                  // Clean up OPFS temp file AFTER worker is fully done
-                  if (!isPreIngested) {
-                    cleanupTempFile(tempFileName).catch(() => {});
-                  }
                   break;
 
                 case 'ERROR': {
+                  settled = true;
                   const errorMsg: string = e.data.error;
                   const errorCode: ExtractorErrorCode = e.data.code ?? 'ERR_WORKER_GENERIC';
                   const customError = new ExtractorError(errorCode, errorMsg);
-                  
-                  this._extracting = false;
-                  if (!this.options.worker) worker?.terminate();
-                  worker = null;
+                  cleanupResources(true);
                   controller.error(customError);
                   break;
                 }
               }
-            } catch (err) {
+            } catch {
               // Stream already closed/errored — ignore late messages
             }
           };
 
           worker.onerror = (event) => {
+            if (settled) return;
+            settled = true;
+            cleanupResources(true);
             try {
               controller.error(new Error(`Worker Script Error: ${event.message || 'Failed to load worker (possible network drop)'}`));
             } catch { /* stream already closed */ }
-            this._extracting = false;
-            worker?.terminate();
-            worker = null;
           };
 
-          // =========================================================================================
-          // ⚠️ CRITICAL ANDROID SAF WARNING ⚠️
-          // Android SAF requires immediate reading of the File object.
-          // We delegate to WorkspaceManager which calls File.stream() immediately.
-          // =========================================================================================
-          // NOTE: WASM is now self-initialized by the worker at boot (25KB inline).
-          // No external fetch or INIT message needed.
+          worker.onmessageerror = () => {
+            if (settled) return;
+            settled = true;
+            cleanupResources(true);
+            try {
+              controller.error(new ExtractorError('ERR_WORKER_GENERIC', 'Worker message deserialization failed'));
+            } catch { /* stream already closed */ }
+          };
 
-          // 7. Ingest file to OPFS (or reuse pre-ingested handle)
+          // Ingest file to OPFS (or reuse pre-ingested handle)
           if (isPreIngested) {
             tempFileName = (input as IngestedFile).opfsFileName;
           } else {
             tempFileName = `extract_${Date.now()}_${Math.random().toString(36).substring(2, 7)}.mp4`;
-            
-            // Ingest to OPFS. This pipes the File straight into an OPFS FileSystemSyncAccessHandle
-            // which the worker can access synchronously.
             await ingestFile(input as File, tempFileName, (status, percent) => {
-              controller.enqueue({
-                type: 'progress',
-                percent,
-                message: status,
-              });
+              if (!settled) {
+                controller.enqueue({
+                  type: 'progress',
+                  percent,
+                  message: status,
+                });
+              }
             }, signal);
           }
-          
-          
+
+          if (settled || !worker) {
+            return;
+          }
+
+          const activeWorker = worker;
           const runPipeline = async () => {
-            try {
-              // Run unified media extraction pipeline (audio and/or video)
-              // The worker handles all logic including skipping streams if disabled.
-              const originalFileName = isPreIngested ? (input as IngestedFile).originalName : (input as File).name;
-              await extractMedia(
-                worker!, 
-                this.options, 
-                tempFileName, 
-                originalFileName
-              );
-
-              // NOTE: Do NOT await ALL_DONE here.
-              // The stream's onmessage handler (line ~475) already catches ALL_DONE
-              // and calls controller.close(). If we also awaited here, the onmessage
-              // handler would set worker=null first, crashing our addEventListener
-              // callback and deadlocking the pipeline forever.
-
-            } finally {
-              // NOTE: Do NOT clean up the OPFS file here.
-              // The worker may still be flushing the decoder and encoding
-              // the last slide. Cleanup happens in the ALL_DONE handler.
-            }
+            if (settled) return;
+            const originalFileName = isPreIngested ? (input as IngestedFile).originalName : (input as File).name;
+            await extractMedia(activeWorker, this.options, tempFileName, originalFileName);
+            // Keep the Web Lock held until the worker finishes (ALL_DONE / ERROR / abort / cancel)
+            // so cleanupStorage() cannot delete the temp file out from under SyncAccessHandle.
+            await lockHeld;
           };
 
-          const pipelinePromise = navigator.locks 
+          const pipelinePromise = navigator.locks
             ? navigator.locks.request(`fe_${tempFileName}`, runPipeline)
             : runPipeline();
 
-          pipelinePromise.catch((err: any) => {
-            // Pipeline will throw if SAF permissions expire or pipeline fails
-            const msg = err?.message ?? String(err ?? 'Unknown pipeline error');
-            this._extracting = false;
-            worker = null;
-            
+          pipelinePromise.catch((err: unknown) => {
+            if (settled) return;
+            settled = true;
+            const msg = err instanceof Error ? err.message : String(err ?? 'Unknown pipeline error');
+            cleanupResources(true);
+
             const isRecoverable = msg.includes('File ingest failed') || msg.includes('could not be read') || msg.includes('FILE_ACCESS_EXPIRED');
             try {
-              if (isRecoverable) {
+              if (err instanceof ExtractorError) {
+                controller.error(err);
+              } else if (isRecoverable) {
                 controller.error(new ExtractorError('ERR_FILE_INGEST', 'File could not be read'));
               } else {
                 controller.error(err instanceof Error ? err : new Error(msg));
               }
             } catch { /* stream already closed/errored */ }
           });
-
-        } catch (err) {
-          controller.error(err);
-          worker?.terminate();
-          worker = null;
+        } catch (err: unknown) {
+          if (settled) return;
+          settled = true;
+          cleanupResources(true);
+          try {
+            controller.error(err);
+          } catch { /* stream already closed/errored */ }
         }
       },
 
       cancel: () => {
-        // Consumer cancelled the stream (e.g. user navigated away)
-        worker?.terminate();
-        worker = null;
-        // Clean up the OPFS file immediately if we implicitly created it
-        if (!isPreIngested) {
-          cleanupTempFile(tempFileName).catch(e => console.warn('Cancel cleanup failed:', e));
-        }
+        if (settled) return;
+        settled = true;
+        cleanupResources(true);
       },
     });
 
@@ -459,23 +393,9 @@ export class FastExtractor {
 
   /**
    * Callback-style extraction — a simpler alternative to ReadableStream.
-   *
-   * Internally calls `extract()` and reads the stream, dispatching to your callbacks.
-   * Returns a Promise that resolves when extraction completes or rejects on fatal error.
-   *
-   * @param file - The video File object
-   * @param callbacks - Object with onSlide, onAudio, onProgress, etc.
-   * @param signal - Optional AbortSignal for cancellation
-   *
-   * @example
-   * await extractor.extractWithCallbacks(file, {
-   *   onSlide: (slide) => console.log('Slide at', slide.timestamp),
-   *   onProgress: (pct, msg) => console.log(`${pct}%: ${msg}`),
-   *   onDone: () => console.log('Done!'),
-   * });
    */
-  async extractWithCallbacks(file: File, callbacks: ExtractorCallbacks, signal?: AbortSignal): Promise<void> {
-    const stream = this.extract(file, signal);
+  async extractWithCallbacks(input: File | IngestedFile, callbacks: ExtractorCallbacks, signal?: AbortSignal): Promise<void> {
+    const stream = this.extract(input, signal);
     const reader = stream.getReader();
 
     try {
@@ -503,7 +423,7 @@ export class FastExtractor {
         }
       }
       callbacks.onDone?.();
-    } catch (err) {
+    } catch (err: unknown) {
       if (err instanceof ExtractorError) {
         callbacks.onError?.(err);
       } else {
@@ -514,5 +434,4 @@ export class FastExtractor {
   }
 }
 
-// ─── Default Export ───
 export default FastExtractor;

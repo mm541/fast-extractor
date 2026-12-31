@@ -4,15 +4,23 @@
  * ============================================================================
  *
  * Internal helper functions that handle the heavy lifting:
- *   1. ingestFile()         — Streams the user's video into OPFS
- *   2. extractVideoChunks() — Triggers video extraction on the Worker via ffmpeg-wasm-demuxer
- *   3. cleanupTempFile()    — Deletes the temp video after extraction
+ *   1. ingestFile()     — Streams the user's video into OPFS
+ *   2. extractMedia()   — Triggers audio/video extraction on the Worker
+ *   3. cleanupTempFile() — Deletes the temp video after extraction
  *
  * These functions are NOT part of the public API. They are only used by
  * FastExtractor.ts internally.
  */
 
+import { ExtractorError } from './errors';
 import type { FastExtractorOptions } from './types';
+
+function getErrorInfo(err: unknown): { name: string; message: string } {
+  if (err instanceof Error) {
+    return { name: err.name, message: err.message };
+  }
+  return { name: 'Error', message: String(err) };
+}
 
 // ─── File Ingestion ───
 
@@ -28,7 +36,7 @@ export async function ingestFile(
   signal?: AbortSignal
 ): Promise<void> {
   if (!navigator.storage?.getDirectory) {
-    throw new Error('OPFS is not supported in this browser.');
+    throw new ExtractorError('ERR_OPFS_NOT_SUPPORTED', 'OPFS is not supported in this browser.');
   }
 
   const root = await navigator.storage.getDirectory();
@@ -48,7 +56,7 @@ export async function ingestFile(
       offset += chunk.byteLength;
       const now = Date.now();
       if (now - lastReportTime > 250) {
-        const pct = Math.floor((offset / file.size) * 100);
+        const pct = file.size > 0 ? Math.floor((offset / file.size) * 100) : 100;
         onProgress(`Ingesting Media: ${pct}%`, pct);
         lastReportTime = now;
       }
@@ -59,51 +67,52 @@ export async function ingestFile(
   try {
     // Android SAF: pipe the file immediately before permissions expire
     await file.stream().pipeThrough(progressTracker).pipeTo(writable, { signal });
-  } catch (err: any) {
-    if (err.name === 'AbortError') {
-      // Clean up OPFS temp file if we created it (direct File path)
-      try {
-        const root = await navigator.storage.getDirectory();
-        const feDir = await root.getDirectoryHandle('.fast_extractor');
-        await feDir.removeEntry(tempFileName);
-      } catch {}
+  } catch (err: unknown) {
+    // Release any open OPFS writable swap lock before removing the partial temp file.
+    try {
+      await writable.abort();
+    } catch {
+      // Writable may already be closed or aborted
+    }
+    try {
+      await feDir.removeEntry(tempFileName);
+    } catch {
+      // Partial file may already be gone or locked
+    }
+
+    const { name, message } = getErrorInfo(err);
+    if (name === 'AbortError') {
       throw err;
     }
-    throw new Error(`FILE_ACCESS_EXPIRED: ${err.message}`);
+    if (name === 'QuotaExceededError') {
+      throw new ExtractorError('ERR_OPFS_PERMISSION', 'Insufficient browser storage quota for video file.');
+    }
+    if (name === 'NotAllowedError' || name === 'SecurityError') {
+      throw new ExtractorError('ERR_OPFS_PERMISSION', message || 'OPFS storage permission denied.');
+    }
+    throw new ExtractorError('ERR_FILE_INGEST', `FILE_ACCESS_EXPIRED: ${message}`);
   }
 }
 
-// ─── Video Chunk Extraction ───
+// ─── Media Extraction Trigger ───
 
 /**
- * Trigger video slide extraction on the Worker via the new FFmpeg WASM demuxer.
+ * Trigger audio and/or video extraction on the Worker via ffmpeg-wasm-demuxer.
  *
- * Unlike the old pipeline, this does NOT read the file or stream packets.
- * The Worker now owns the entire demuxing pipeline internally using
- * ffmpeg-wasm-demuxer with OPFS SyncAccessHandle for maximum throughput.
- *
- * Backpressure is handled entirely within the Worker thread via
- * `await slideExtractor.feedChunk()` — zero cross-thread messaging required.
+ * The Worker owns the entire demuxing pipeline internally using OPFS
+ * SyncAccessHandle for maximum throughput and same-thread backpressure.
  */
 export async function extractMedia(
-  worker: Worker, 
-  options: FastExtractorOptions, 
+  worker: Worker,
+  options: FastExtractorOptions,
   tempFileName: string,
   originalFileName: string,
 ): Promise<void> {
   try {
-    // Get the OPFS file handle to pass to the worker
     const root = await navigator.storage.getDirectory();
     const feDir = await root.getDirectoryHandle('.fast_extractor');
     const fileHandle = await feDir.getFileHandle(tempFileName);
 
-    // Send the EXTRACT_VIDEO command — the worker handles everything from here.
-    // The worker will:
-    //   1. Open the file via OPFS SyncAccessHandle
-    //   2. Init FFmpegDemuxer and probe the container
-    //   3. Configure WebCodecs VideoDecoder
-    //   4. Run the packet loop with same-thread backpressure
-    //   5. Flush and emit ALL_DONE when complete
     worker.postMessage({
       type: 'EXTRACT_MEDIA',
       fileHandle,
@@ -113,12 +122,9 @@ export async function extractMedia(
       fileName: originalFileName,
       mode: options.mode ?? 'turbo',
     });
-
-    // NOTE: We do NOT await ALL_DONE here.
-    // The FastExtractor.ts onmessage handler catches ALL_DONE
-    // and calls controller.close(). Awaiting here would deadlock.
-  } catch (err: any) {
-    throw new Error(`Video extraction failed: ${err.message}`);
+  } catch (err: unknown) {
+    const { message } = getErrorInfo(err);
+    throw new Error(`Video extraction failed: ${message}`);
   }
 }
 
@@ -126,19 +132,26 @@ export async function extractMedia(
 
 /**
  * Delete the temporary video file from OPFS after extraction completes.
- * Only deletes the named video file — leaves other artifacts intact.
- * Lifecycle note: only called for the direct File path (non-pre-ingested).
- * Pre-ingested files are cleaned up explicitly by calling resetApp / cleanupStorage, and direct File paths auto-clean.
+ * Only called for the direct File path (non-pre-ingested).
  */
-export async function cleanupTempFile(
-  tempFileName: string
-): Promise<void> {
+export async function cleanupTempFile(tempFileName: string): Promise<void> {
+  if (!tempFileName) return;
   try {
     const root = await navigator.storage.getDirectory();
     const feDir = await root.getDirectoryHandle('.fast_extractor');
-    await feDir.removeEntry(tempFileName);
-    console.log(`[WorkspaceManager] Cleaned up temp file: ${tempFileName}`);
-  } catch (e) {
-    console.warn(`[WorkspaceManager] Failed to cleanup ${tempFileName}:`, e);
+    try {
+      await feDir.removeEntry(tempFileName);
+    } catch (err: unknown) {
+      if (err instanceof DOMException && err.name === 'NoModificationAllowedError') {
+        // A freshly terminated worker may still be releasing SyncAccessHandle — retry once.
+        await new Promise<void>(resolve => setTimeout(resolve, 150));
+        await feDir.removeEntry(tempFileName);
+      } else {
+        throw err;
+      }
+    }
+  } catch (err: unknown) {
+    if (err instanceof DOMException && err.name === 'NotFoundError') return;
+    console.warn(`[WorkspaceManager] Failed to cleanup ${tempFileName}:`, err);
   }
 }

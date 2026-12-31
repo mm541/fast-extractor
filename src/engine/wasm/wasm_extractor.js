@@ -1,29 +1,48 @@
 /* @ts-self-types="./wasm_extractor.d.ts" */
 
 /**
- * Commit current grayscale frame as the new baseline (raw_b → raw_a).
+ * Commit current grayscale frame (and cached edge map) as the new baseline.
  */
 export function commit_baseline() {
     wasm.commit_baseline();
 }
 
 /**
- * Structural dissimilarity between Baseline (raw_a) and Current (raw_b) in [0.0, 1.0].
- * @param {bigint} mask
+ * Compare Baseline (raw_a) vs Current (raw_b) in [0.0, 1.0].
+ * When `use_auto_mask` is true, excludes both `user_mask` and cells flagged as
+ * dynamic motion; when false (dead-still Turbo frame), excludes only `user_mask`
+ * so a stale mask from a prior transition never hides a finished slide.
+ * @param {bigint} user_mask
+ * @param {boolean} use_auto_mask
  * @returns {number}
  */
-export function compare_baseline_current(mask) {
-    const ret = wasm.compare_baseline_current(mask);
+export function compare_baseline_current(user_mask, use_auto_mask) {
+    const ret = wasm.compare_baseline_current(user_mask, use_auto_mask);
     return ret;
 }
 
 /**
- * Structural dissimilarity between Previous (raw_prev) and Current (raw_b) in [0.0, 1.0].
- * @param {bigint} mask
+ * Compute Previous→Current dilated-edge motion stats ONCE (side-effect-free on
+ * `edge_a` and `cell_activity`). Caches `prev_diffs` for `update_motion_mask`
+ * and stores the unmasked relative-edge ratio for `get_last_prev_rel_unmasked`.
+ * Returns the masked relative unmatched edge ratio in [0.0, 1.0].
+ * @param {bigint} user_mask
  * @returns {number}
  */
-export function compare_prev_current(mask) {
-    const ret = wasm.compare_prev_current(mask);
+export function compare_prev_motion(user_mask) {
+    const ret = wasm.compare_prev_motion(user_mask);
+    return ret;
+}
+
+/**
+ * Brightness-invariant zero-mean L1 motion score between Previous and Current in [0.0, 1.0].
+ * Subsamples unmasked 8×8 cells to detect camera pans, zooms, fades, and transitions
+ * without being fooled by global exposure shifts or masked regions.
+ * @param {bigint} user_mask
+ * @returns {number}
+ */
+export function compare_prev_zl1(user_mask) {
+    const ret = wasm.compare_prev_zl1(user_mask);
     return ret;
 }
 
@@ -32,6 +51,25 @@ export function compare_prev_current(mask) {
  */
 export function copy_rgba_to_gray() {
     wasm.copy_rgba_to_gray();
+}
+
+/**
+ * Returns the 64-bit mask of cells currently auto-masked as dynamic motion (debug/telemetry).
+ * @returns {bigint}
+ */
+export function get_dynamic_mask() {
+    const ret = wasm.get_dynamic_mask();
+    return BigInt.asUintN(64, ret);
+}
+
+/**
+ * Returns the unmasked Previous→Current relative unmatched edge ratio cached
+ * by the most recent `compare_prev_motion` call (used for Turbo hard-cut bypass).
+ * @returns {number}
+ */
+export function get_last_prev_rel_unmasked() {
+    const ret = wasm.get_last_prev_rel_unmasked();
+    return ret;
 }
 
 /**
@@ -47,10 +85,20 @@ export function init_arena() {
 }
 
 /**
- * Rotate current grayscale frame into previous buffer (raw_b → raw_prev).
+ * Rotate current frame (and cached edge map) into previous buffer (raw_b → raw_prev).
  */
 export function shift_current_to_prev() {
     wasm.shift_current_to_prev();
+}
+
+/**
+ * Update the per-cell auto-motion activity map from Previous→Current diffs.
+ * Reuses cached `prev_diffs` when `compare_prev_motion` was already called this frame.
+ * Call AFTER `compare_baseline_current` so newly arrived changes aren't masked on arrival.
+ * @param {bigint} user_mask
+ */
+export function update_motion_mask(user_mask) {
+    wasm.update_motion_mask(user_mask);
 }
 
 function __wbg_get_imports() {

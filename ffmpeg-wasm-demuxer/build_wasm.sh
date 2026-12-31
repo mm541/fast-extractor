@@ -12,8 +12,9 @@ emcc src/demuxer.c \
   -I "$FFMPEG_INCLUDE" \
   -o pkg/ffmpeg_demuxer.js \
   -s MODULARIZE=1 \
+  -s EXPORT_ES6=1 \
   -s EXPORT_NAME="createDemuxerModule" \
-  -s EXPORTED_RUNTIME_METHODS="['ccall','cwrap','addFunction','HEAPU8','wasmMemory','getValue','UTF8ToString','removeFunction']" \
+  -s EXPORTED_RUNTIME_METHODS="['ccall','addFunction','wasmMemory','UTF8ToString','removeFunction']" \
   -s EXPORTED_FUNCTIONS="[
     '_wasm_demuxer_new', 
     '_wasm_demuxer_init', 

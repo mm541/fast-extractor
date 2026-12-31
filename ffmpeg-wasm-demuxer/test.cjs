@@ -1,4 +1,3 @@
-const createDemuxerModule = require('./pkg/ffmpeg_demuxer.js');
 const fs = require('fs');
 
 const VIDEO_PATH = process.argv[2];
@@ -11,12 +10,13 @@ if (!VIDEO_PATH) {
 const CODEC_TYPES = { 0: 'VIDEO', 1: 'AUDIO', 2: 'DATA', 3: 'SUBTITLE', 4: 'ATTACHMENT' };
 // Common codec IDs
 const CODEC_NAMES = {
-    27: 'H.264', 173: 'VP9', 225: 'AV1', 174: 'VP8', 35: 'HEVC',
+    27: 'H.264', 167: 'VP9', 225: 'AV1', 139: 'VP8', 173: 'HEVC',
     86018: 'AAC', 86017: 'MP3', 86076: 'Opus', 86021: 'Vorbis', 86028: 'FLAC',
 };
 
 async function runTest() {
     console.log("Loading Emscripten WASM module...");
+    const { default: createDemuxerModule } = await import('./pkg/ffmpeg_demuxer.js');
     const Module = await createDemuxerModule({
         print: (text) => console.log("[FFMPEG STDOUT]", text),
         printErr: (text) => console.error("[FFMPEG STDERR]", text)
@@ -29,17 +29,17 @@ async function runTest() {
 
     const fd = fs.openSync(VIDEO_PATH, 'r');
     const fileSize = fs.fstatSync(fd).size;
-    let offset = 0;
+    let fileOffset = 0;
 
     console.log(`Size: ${(fileSize / 1024 / 1024).toFixed(1)} MB\n`);
 
     // ── Read Callback ──
     const jsReadCallback = (bufPtr, size) => {
         try {
-            const view = new Uint8Array(Module.wasmMemory.buffer, bufPtr, size);
-            const bytesRead = fs.readSync(fd, view, 0, size, offset);
-            if (bytesRead === 0) return -1;
-            offset += bytesRead;
+            const view = new Uint8Array(Module.wasmMemory.buffer, bufPtr >>> 0, size);
+            const bytesRead = fs.readSync(fd, view, 0, size, fileOffset);
+            if (bytesRead === 0) return 0; // EOF → AVERROR_EOF
+            fileOffset += bytesRead;
             return bytesRead;
         } catch (e) {
             console.error("FS Read Error:", e);
@@ -50,22 +50,25 @@ async function runTest() {
     // ── Seek Callback (Native BigInt) ──
     const jsSeekCallback = (offset, whence) => {
         const AVSEEK_SIZE = 0x10000;
+        const AVSEEK_FORCE = 0x20000;
+        const baseWhence = whence & ~AVSEEK_FORCE;
         let newPos;
 
-        if (whence === AVSEEK_SIZE) {
+        if (baseWhence === AVSEEK_SIZE) {
             newPos = fileSize;
         } else {
             const offsetNum = Number(offset);
-            switch (whence) {
-                case 0: newPos = offsetNum; break;        // SEEK_SET
-                case 1: newPos = offset + offsetNum; break; // SEEK_CUR
-                case 2: newPos = fileSize + offsetNum; break; // SEEK_END
+            switch (baseWhence) {
+                case 0: newPos = offsetNum; break;              // SEEK_SET
+                case 1: newPos = fileOffset + offsetNum; break; // SEEK_CUR
+                case 2: newPos = fileSize + offsetNum; break;   // SEEK_END
                 default: return -1n;
             }
-            offset = newPos;
+            if (!Number.isFinite(newPos) || newPos < 0) return -1n;
+            fileOffset = newPos;
         }
 
-        return BigInt(newPos);
+        return BigInt(Math.trunc(newPos));
     };
 
     const readPtr = Module.addFunction(jsReadCallback, 'iii');
@@ -76,7 +79,12 @@ async function runTest() {
         // 1. INIT
         // ═══════════════════════════════════════
         console.log("▸ Instantiating demuxer...");
-        const demuxerPtr = Module.ccall('wasm_demuxer_new', 'number', ['number', 'number'], [readPtr, seekPtr]);
+        const demuxerPtr = Module.ccall(
+            'wasm_demuxer_new',
+            'number',
+            ['number', 'number', 'number', 'number'],
+            [readPtr, seekPtr, 1024 * 1024, 0]
+        );
         if (demuxerPtr === 0) { console.error("FATAL: Failed to allocate Demuxer"); return; }
 
         console.log("▸ Opening file...");
@@ -181,9 +189,8 @@ async function runTest() {
 
             const size = h32[p32 + 1];
             const pts = h64[p64 + 1];
-            const dts = h64[p64 + 2];
-            const isKey = h32[p32 + 6];
-            const idx = h32[p32 + 7];
+            const isKey = h32[p32 + 8];
+            const idx = h32[p32 + 9];
 
             if (idx === videoIdx) {
                 videoPkts++;
@@ -225,8 +232,8 @@ async function runTest() {
 
                 const size = h32[p32 + 1];
                 const pts = h64[p64 + 1];
-                const isKey = h32[p32 + 6];
-                const idx = h32[p32 + 7];
+                const isKey = h32[p32 + 8];
+                const idx = h32[p32 + 9];
 
                 const label = idx === videoIdx ? 'V' : idx === audioIdx ? 'A' : '?';
                 const tb = idx === videoIdx ? videoTbDen : audioTbDen;
@@ -247,6 +254,8 @@ async function runTest() {
     } catch (e) {
         console.error("Test failed:", e);
     } finally {
+        Module.removeFunction(readPtr);
+        Module.removeFunction(seekPtr);
         fs.closeSync(fd);
     }
 }

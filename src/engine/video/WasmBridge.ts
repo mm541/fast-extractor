@@ -6,7 +6,7 @@
  * Manages all direct interaction with the WASM linear memory arena:
  *   - Reused OffscreenCanvas at comparison resolution (384×216)
  *   - VideoFrame → RGBA pixel extraction into the WASM staging buffer
- *   - RGBA → Grayscale conversion, baseline commit, and Tiled DSSIM scoring
+ *   - Grayscale conversion, baseline commit, and Sobel Edge-XOR scoring
  *
  * ⚠️ CRITICAL: CANVAS REUSE
  *   compareCanvas is created once and reused for ALL frames.
@@ -14,8 +14,8 @@
  *   and GPU memory fragmentation leading to OOM on mobile.
  *
  * ⚠️ ALLOCATION NOTE
- *   getImageData() allocates a ~331KB ImageData per frame (5× smaller than 480p).
- *   The WASM target view is cached and only recreated if WASM memory grows.
+ *   getImageData() allocates ~324KB per frame at 384×216 (5× smaller than
+ *   480p). The WASM target view is cached and only recreated on memory growth.
  */
 
 import type { WasmModule } from '../types';
@@ -35,8 +35,16 @@ export class WasmBridge {
   /** Tracks ArrayBuffer identity to detect WASM memory growth/detach. */
   private lastWasmBuffer: ArrayBuffer | null = null;
 
+  /** Clockwise display rotation (0, 90, 180, 270) applied before downscaling. */
+  private rotationDeg = 0;
+
   constructor(wasm: WasmModule) {
     this.wasm = wasm;
+  }
+
+  /** Set clockwise rotation so 8×8 mask coordinates match rotated display frames. */
+  setRotation(cwDeg: number): void {
+    this.rotationDeg = cwDeg === 90 || cwDeg === 180 || cwDeg === 270 ? cwDeg : 0;
   }
 
   /**
@@ -47,13 +55,32 @@ export class WasmBridge {
     if (!this.compareCanvas) {
       this.compareCanvas = new OffscreenCanvas(CMP_W, CMP_H);
       this.compareCtx = this.compareCanvas.getContext('2d', { willReadFrequently: true })!;
-      // Bilinear smoothing preserves thin text/handwriting strokes during 5× downscale
+      // Bilinear smoothing preserves thin text, chalk, and code strokes on downscale
       this.compareCtx.imageSmoothingEnabled = true;
       this.compareCtx.imageSmoothingQuality = 'low';
     }
 
-    this.compareCtx!.drawImage(frame, 0, 0, CMP_W, CMP_H);
-    const { data } = this.compareCtx!.getImageData(0, 0, CMP_W, CMP_H);
+    const ctx = this.compareCtx!;
+    if (this.rotationDeg === 0) {
+      ctx.drawImage(frame, 0, 0, CMP_W, CMP_H);
+    } else {
+      ctx.save();
+      if (this.rotationDeg === 90) {
+        ctx.translate(CMP_W, 0);
+        ctx.rotate(Math.PI / 2);
+        ctx.drawImage(frame, 0, 0, CMP_H, CMP_W);
+      } else if (this.rotationDeg === 180) {
+        ctx.translate(CMP_W, CMP_H);
+        ctx.rotate(Math.PI);
+        ctx.drawImage(frame, 0, 0, CMP_W, CMP_H);
+      } else {
+        ctx.translate(0, CMP_H);
+        ctx.rotate(-Math.PI / 2);
+        ctx.drawImage(frame, 0, 0, CMP_H, CMP_W);
+      }
+      ctx.restore();
+    }
+    const { data } = ctx.getImageData(0, 0, CMP_W, CMP_H);
 
     const currentBuffer = this.wasm.memory.buffer;
     if (currentBuffer !== this.lastWasmBuffer) {
@@ -70,7 +97,7 @@ export class WasmBridge {
     this.wasm.copy_rgba_to_gray();
   }
 
-  /** Commit current grayscale frame as the new baseline (raw_b → raw_a). */
+  /** Commit current grayscale frame (and cached edge map) as the new baseline. */
   commitCurrentAsBaseline(): void {
     this.wasm.commit_baseline();
   }
@@ -80,14 +107,32 @@ export class WasmBridge {
     this.wasm.shift_current_to_prev();
   }
 
-  /** Tiled DSSIM score in [0.0, 1.0]: Baseline (A) vs Current (B). */
-  compareBaselineToCurrent(mask: bigint): number {
-    return this.wasm.compare_baseline_current(mask);
+  /** Sobel Edge-XOR change score in [0.0, 1.0]: Baseline (A) vs Current (B). */
+  compareBaselineToCurrent(mask: bigint, useAutoMask: boolean = true): number {
+    return this.wasm.compare_baseline_current(mask, useAutoMask);
   }
 
-  /** Tiled DSSIM score in [0.0, 1.0]: Previous (Prev) vs Current (B). */
-  comparePrevToCurrent(mask: bigint): number {
-    return this.wasm.compare_prev_current(mask);
+  /**
+   * Compute Prev→Curr dilated-edge motion stats once (side-effect-free on
+   * baseline & activity map). Returns masked relative unmatched edge ratio [0, 1].
+   */
+  comparePrevMotion(mask: bigint): number {
+    return this.wasm.compare_prev_motion(mask);
+  }
+
+  /** Unmasked Prev→Curr relative unmatched edge ratio from the last comparePrevMotion() call. */
+  getLastPrevRelUnmasked(): number {
+    return this.wasm.get_last_prev_rel_unmasked();
+  }
+
+  /** Update per-cell auto motion mask from Previous (Prev) vs Current (B). */
+  updateMotionMask(mask: bigint): void {
+    this.wasm.update_motion_mask(mask);
+  }
+
+  /** Brightness-invariant zero-mean L1 motion score in [0.0, 1.0]: Prev vs Current. */
+  comparePrevZL1(mask: bigint): number {
+    return this.wasm.compare_prev_zl1(mask);
   }
 
   /** Raw WASM linear memory (used for RAM estimation metrics). */

@@ -3,50 +3,19 @@
  * extractor.ts — Slide Extraction Orchestrator
  * ============================================================================
  *
- * ⚠️ CRITICAL ARCHITECTURE HAZARDS: WEBCODECS DECODER INVARIANTS
- * 1. OOM Hazard: Mobile hardware decoders crash if fed too many chunks. `maxQueue`
- *    MUST be kept low (e.g. 5) in sequential mode.
- * 2. Dropped-Frame Deadlock: Mobile decoders silently drop frames under load.
- *    Wiring backpressure to the `output` callback causes deadlocks. You MUST use
- *    `ondequeue` to instantly resolve backpressure regardless of dropped frames.
- * 3. Batching Starvation: Hardware decoders batch frames (B-frame reordering).
- *    If `maxQueue` is 5, but the decoder waits for 10 frames before outputting, 
- *    the pipeline starves and locks up. You MUST use `optimizeForLatency: true` 
- *    to force strict 1-in-1-out processing.
- * See `docs/WEBCODECS_HAZARDS.md` for detailed explanations.
+ * Connects WebCodecs VideoDecoder to the detection engine:
+ *   video/WasmBridge.ts    — WASM memory interactions (384×216 grayscale, Sobel, auto mask, z-L1)
+ *   video/SlideDetector.ts — Stillness-gated dilated Sobel Edge-XOR detector
+ *   video/ImageRenderer.ts — Canvas capture, rotation, & WebP/JPEG encoding
  *
- * ============================================================================
- *
- * This class is the thin orchestrator that connects WebCodecs decoding to the
- * detection engine. The heavy lifting is delegated to:
- *
- *   video/WasmBridge.ts    — WASM memory interactions (pixel ingestion, Tiled DSSIM)
- *   video/SlideDetector.ts — 2-state Stable/Settling detection state machine
- *   video/ImageRenderer.ts — Canvas capture & WebP/JPEG encoding
- *   types.ts               — Shared types, interfaces, default config
- *
- * ⚠️ CRITICAL: VIDEOFRAME LIFETIME
- *   VideoFrame objects hold GPU-backed textures (~1-4MB each).
- *   They MUST be closed immediately after pixel extraction.
- *   processFrame() closes the frame in a finally{} block.
- *   If you add any new code path that receives a VideoFrame,
- *   ALWAYS ensure frame.close() is called even on error paths.
- *
- * CONFIGURATION REFERENCE:
- *   sensitivity (1-100, default 50)
- *     Slide change sensitivity mapped exponentially to a Tiled DSSIM threshold.
- *     Lower = full-slide transitions only. Higher = incremental bullets/writing.
- *
- *   minSlideDuration (1-30s, default 3)
- *     Minimum seconds between two slide emissions.
- *     Prevents rapid-fire emissions during animations.
- *
- *   sampleFps (0.2-10, default 1) [sequential mode only]
- *     Frame sampling rate for sequential mode.
- *     1 = compare 1 frame per second (default).
- *     Ignored in turbo mode (turbo always decodes every keyframe).
+ * Key WebCodecs invariants:
+ *   1. Keep decode queue low (`MAX_DECODE_QUEUE = 3`) to avoid mobile OOM.
+ *   2. Drive backpressure from `ondequeue` (never `output`), so dropped frames
+ *      cannot deadlock the pipeline.
+ *   3. Always close VideoFrames in `finally{}` blocks.
  */
 
+import { ExtractorError } from '../errors';
 import { WasmBridge, CMP_W, CMP_H } from './WasmBridge';
 import { ImageRenderer } from './ImageRenderer';
 import { SlideDetector } from './SlideDetector';
@@ -57,46 +26,42 @@ import type {
   WasmModule,
 } from '../types';
 
-// Re-export everything consumers need
 export { DEFAULT_OPTIONS, CMP_W, CMP_H };
 export type { SlideExtractorOptions, ExtractionMetrics, WasmModule };
 
-/**
- * ARCHITECTURE: Stream + selective keyframe decode.
- *
- * Stream ALL packets from demuxer (fast sequential I/O, zero round-trips).
- * Only DECODE packets that are keyframes near our sample times.
- * Everything else is skipped at zero cost.
- */
+function normalizeRotationCw(ffmpegCcwDeg: number): number {
+  if (!Number.isFinite(ffmpegCcwDeg)) return 0;
+  const snapped = Math.round(ffmpegCcwDeg / 90) * 90;
+  return (((-snapped) % 360) + 360) % 360;
+}
+
 export class SlideExtractor {
   private options: SlideExtractorOptions;
   private bridge: WasmBridge;
   private renderer: ImageRenderer;
   private detector: SlideDetector;
 
-  // Chunk-fed decoder state
   private decoder: VideoDecoder | null = null;
   private decoderConfig: VideoDecoderConfig | null = null;
   private videoDuration = 0;
   private chunkCount = 0;
   private lastKeyframeTs = -1;
   private lastReportTs = 0;
+  private lastOutputTs = -Infinity;
+  private consecutiveDecodeErrors = 0;
+  private decodedFrameCount = 0;
+  private fatalDecodeError: ExtractorError | null = null;
   private pendingBackpressureResolve: (() => void) | null = null;
 
   // VideoDecoder requires a keyframe after configure() or flush().
   private needsKeyframe = true;
-
-  // Sequential mode: sampleFps gating
   private nextCaptureTime = 0;
-
-  // processedFrames tracks only frames that pass the sampleFps gate
   private processedFrames = { value: 0 };
 
   private metrics: ExtractionMetrics = {
-    startTime: 0, totalFrames: 0, totalSlides: 0, peakRamMb: 0, avgFrameProcessTimeMs: 0
+    startTime: 0, totalFrames: 0, totalSlides: 0, peakRamMb: 0, avgFrameProcessTimeMs: 0,
   };
 
-  // Placeholder dimensions — overwritten by configure()
   private videoWidth = 1920;
   private videoHeight = 1080;
 
@@ -110,81 +75,100 @@ export class SlideExtractor {
 
   /**
    * Configure the internal VideoDecoder. Must be called before feedChunk().
-   * Accepts a VideoDecoderConfig from the demuxer.
-   *
-   * In turbo mode, attempts to use 'prefer-software' to avoid opaque GPU textures
-   * that render as black frames on OffscreenCanvas in workers.
+   * @param rotation - FFmpeg display matrix rotation in degrees (CCW).
    */
-  public async configure(config: VideoDecoderConfig, videoDuration: number = 0) {
+  public async configure(config: VideoDecoderConfig, videoDuration: number = 0, rotation: number = 0) {
+    if (this.decoder && this.decoder.state !== 'closed') {
+      try { this.decoder.close(); } catch { /* already closed */ }
+    }
+    this.decoder = null;
+
     this.metrics = { startTime: performance.now(), totalFrames: 0, totalSlides: 0, peakRamMb: 0, avgFrameProcessTimeMs: 0 };
     this.processedFrames = { value: 0 };
     this.needsKeyframe = true;
     this.nextCaptureTime = 0;
+    this.chunkCount = 0;
+    this.lastKeyframeTs = -1;
+    this.lastReportTs = 0;
+    this.lastOutputTs = -Infinity;
+    this.consecutiveDecodeErrors = 0;
+    this.decodedFrameCount = 0;
+    this.fatalDecodeError = null;
 
+    const cwDeg = normalizeRotationCw(rotation);
     this.videoWidth = config.codedWidth || 1920;
     this.videoHeight = config.codedHeight || 1080;
     this.videoDuration = videoDuration;
 
-    // Propagate state to sub-modules
+    this.bridge.setRotation(cwDeg);
+    this.renderer.setRotation(cwDeg);
     this.renderer.setMetrics(this.metrics);
     this.renderer.setVideoDimensions(this.videoWidth, this.videoHeight);
     this.renderer.resetEmitChain();
     this.detector.reset(this.metrics);
 
-    // Turbo: prefer-software decoder to avoid opaque GPU textures that
-    // drawImage() reads as black frames on OffscreenCanvas in workers.
-    // Both modes MUST use optimizeForLatency: true to force 1-in-1-out decoding.
-    const baseConfig = { ...config, optimizeForLatency: true };
-    let decoderConfig: VideoDecoderConfig = baseConfig;
+    // Build fallback candidate list ordered from preferred to baseline.
+    const candidates: VideoDecoderConfig[] = [];
     if (this.options.mode === 'turbo') {
-      try {
-        const swConfig = { ...baseConfig, hardwareAcceleration: 'prefer-software' as const };
-        const supported = await VideoDecoder.isConfigSupported(swConfig);
-        if (supported.supported) decoderConfig = swConfig;
-      } catch { /* browser doesn't support isConfigSupported — use default */ }
+      candidates.push({ ...config, optimizeForLatency: true, hardwareAcceleration: 'prefer-software' });
     }
-    this.decoderConfig = decoderConfig;
+    candidates.push({ ...config, optimizeForLatency: true });
+    candidates.push({ ...config });
 
-    // Create the decoder
+    let selectedConfig: VideoDecoderConfig | null = null;
+    if (typeof VideoDecoder.isConfigSupported === 'function') {
+      let checkSucceeded = false;
+      for (const candidate of candidates) {
+        try {
+          const result = await VideoDecoder.isConfigSupported(candidate);
+          checkSucceeded = true;
+          if (result.supported) {
+            selectedConfig = candidate;
+            break;
+          }
+        } catch {
+          // Try next candidate config
+        }
+      }
+      if (checkSucceeded && !selectedConfig) {
+        throw new ExtractorError('ERR_VIDEO_DECODE', `Video codec "${config.codec}" is not supported by this browser.`);
+      }
+    }
+
+    this.decoderConfig = selectedConfig ?? { ...config, optimizeForLatency: true };
     this.decoder = this.makeDecoder();
   }
 
-  /**
-   * Get the number of slide images currently being encoded or queued.
-   */
   public getPendingEncodesCount(): number {
     return this.renderer.getPendingEncodes();
   }
 
   /**
    * Feed one encoded video chunk into the decoder pipeline.
-   * Handles backpressure internally — will block if decode queue is full.
+   * Blocks when decode or encode queues reach capacity.
    */
-  public async feedChunk(data: ArrayBuffer, timestamp: number, type: 'key' | 'delta') {
+  public async feedChunk(data: BufferSource, timestamp: number, type: 'key' | 'delta') {
     if (!this.decoder || !this.decoderConfig) {
       throw new Error('SlideExtractor.configure() must be called before feedChunk()');
+    }
+    if (this.fatalDecodeError) {
+      throw this.fatalDecodeError;
     }
 
     this.chunkCount++;
     const tsSec = timestamp / 1e6;
 
-    // Skip duplicate keyframes in turbo mode
+    // Recover from backwards PTS jumps in concatenated recordings.
+    if (tsSec + 2.0 < this.lastReportTs) {
+      this.lastReportTs = tsSec;
+      this.lastKeyframeTs = -1;
+    }
+
     if (this.options.mode === 'turbo' && type === 'key') {
       if (tsSec === this.lastKeyframeTs) return;
       this.lastKeyframeTs = tsSec;
     }
 
-    // ── Unified Backpressure ──
-    // Two pressures converge here:
-    //   1. Decoder queue: too many encoded chunks waiting to be decoded.
-    //   2. Encode queue: too many uncompressed ImageBitmaps waiting for
-    //      convertToBlob(). Each bitmap pins ~8MB of GPU/CPU memory.
-    //
-    // Because the decoder's output callback is synchronous (can't await),
-    // we can't block inside it. Instead we throttle the INPUT: if the
-    // encode queue is backed up, we stop feeding new packets entirely.
-    // The decoder queue drains on its own, but since we also cap it at 3,
-    // the overshoot is bounded to at most ~3 extra frames.
     const MAX_PENDING_ENCODES = 2;
     const MAX_DECODE_QUEUE = 3;
     while (
@@ -193,29 +177,40 @@ export class SlideExtractor {
         this.decoder.decodeQueueSize >= MAX_DECODE_QUEUE
       )
     ) {
-      await Promise.race([
-        new Promise<void>(r => { this.pendingBackpressureResolve = r; }),
-        new Promise<void>(r => setTimeout(r, 16))
-      ]);
+      await new Promise<void>(resolve => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          if (this.pendingBackpressureResolve === finish) {
+            this.pendingBackpressureResolve = null;
+          }
+          resolve();
+        };
+        const timer = setTimeout(finish, 16);
+        this.pendingBackpressureResolve = finish;
+      });
     }
 
-    // Gate: skip delta frames until a keyframe arrives after configure/reset
+    if (this.fatalDecodeError) {
+      throw this.fatalDecodeError;
+    }
+
     if (this.needsKeyframe && type !== 'key') return;
     if (type === 'key') this.needsKeyframe = false;
 
-    // Decode
     if (this.decoder.state === 'closed') {
       this.decoder = this.makeDecoder();
     }
     try {
       const chunk = new EncodedVideoChunk({ type, timestamp, data });
       this.decoder.decode(chunk);
-    } catch (e: any) {
+    } catch (e: unknown) {
       console.warn(`${this.options.mode} decode error (skipping chunk):`, e);
       this.needsKeyframe = true;
     }
 
-    // Progress reporting
     if (tsSec >= this.lastReportTs + 1 && this.videoDuration > 0) {
       this.updateMetrics(this.decoder.decodeQueueSize);
       this.options.onProgress(
@@ -229,12 +224,17 @@ export class SlideExtractor {
 
   /**
    * Flush the decoder pipeline and emit the final pending candidate.
-   * Returns the final extraction metrics.
    */
   public async flush(): Promise<ExtractionMetrics> {
     if (this.decoder && this.decoder.state !== 'closed') {
-      await this.decoder.flush();
-      this.decoder.close();
+      try {
+        await this.decoder.flush();
+      } catch (e: unknown) {
+        console.warn(`${this.options.mode} decoder flush error (continuing to final slide):`, e);
+      }
+      try {
+        this.decoder.close();
+      } catch { /* already closed */ }
     }
     this.decoder = null;
 
@@ -244,37 +244,44 @@ export class SlideExtractor {
     this.metrics.videoDurationSec = this.videoDuration;
     this.metrics.endTime = performance.now();
     this.metrics.jobElapsedMs = this.metrics.endTime - this.metrics.startTime;
-    this.options.onProgress(100, "Done", this.metrics);
+    this.options.onProgress(100, 'Done', this.metrics);
     return this.metrics;
   }
 
   /**
-   * Forcibly release all hardware resources if an error aborts extraction.
+   * Forcibly release all hardware and canvas resources.
    */
   public destroy() {
     if (this.decoder && this.decoder.state !== 'closed') {
-      try { this.decoder.close(); } catch {}
+      try { this.decoder.close(); } catch { /* already closed */ }
     }
     this.decoder = null;
     this.detector.destroy();
+    this.renderer.destroy();
     if (this.pendingBackpressureResolve) {
-      try { this.pendingBackpressureResolve(); } catch {}
+      try { this.pendingBackpressureResolve(); } catch { /* ignore */ }
       this.pendingBackpressureResolve = null;
     }
   }
 
-  // ─── Internal decoder management ───
-
   private makeDecoder(): VideoDecoder {
     const d = new VideoDecoder({
       output: (frame) => {
+        this.consecutiveDecodeErrors = 0;
+        this.decodedFrameCount++;
         const ts = frame.timestamp / 1e6;
 
-        // Sequential sampleFps gating: decode every frame (reference chain)
-        // but only process at sampleFps rate.
-        if (this.options.mode === 'sequential' && ts < this.nextCaptureTime) {
-          frame.close();
-          return;
+        if (this.options.mode === 'sequential') {
+          if (this.lastOutputTs !== -Infinity && ts + 2.0 < this.lastOutputTs) {
+            this.nextCaptureTime = ts;
+          }
+          if (ts > this.lastOutputTs || ts + 2.0 < this.lastOutputTs) {
+            this.lastOutputTs = ts;
+          }
+          if (ts < this.nextCaptureTime) {
+            frame.close();
+            return;
+          }
         }
 
         const t0 = performance.now();
@@ -285,24 +292,39 @@ export class SlideExtractor {
               (this.metrics.avgFrameProcessTimeMs * (this.processedFrames.value - 1) + (performance.now() - t0))
               / this.processedFrames.value;
           }
-        } catch (e) {
+        } catch (e: unknown) {
           console.warn(`${this.options.mode}: processFrame threw (skipping frame):`, e);
         }
 
-        // Advance the capture gate for sequential mode
         if (this.options.mode === 'sequential') {
           this.nextCaptureTime = ts + (1 / (this.options.sampleFps || 1));
         }
       },
       error: (e) => {
+        this.consecutiveDecodeErrors++;
         console.warn(`${this.options.mode} decode pipeline error:`, e);
         this.needsKeyframe = true;
+
+        if (this.consecutiveDecodeErrors >= 3 && this.decoderConfig?.hardwareAcceleration === 'prefer-software') {
+          const fallback = { ...this.decoderConfig };
+          delete fallback.hardwareAcceleration;
+          this.decoderConfig = fallback;
+          this.consecutiveDecodeErrors = 0;
+          console.warn(`${this.options.mode}: dropping prefer-software hint after repeated decode errors`);
+        } else if (this.consecutiveDecodeErrors >= 10 && this.decodedFrameCount === 0) {
+          const msg = e instanceof Error ? e.message : String(e);
+          this.fatalDecodeError = new ExtractorError(
+            'ERR_VIDEO_DECODE',
+            `VideoDecoder failed repeatedly without decoding any frames: ${msg}`
+          );
+        }
+
         if (this.pendingBackpressureResolve) {
           const r = this.pendingBackpressureResolve;
           this.pendingBackpressureResolve = null;
           r();
         }
-      }
+      },
     });
 
     d.ondequeue = () => {
@@ -317,17 +339,12 @@ export class SlideExtractor {
     return d;
   }
 
-  // ─── Metrics ───
-
   private updateMetrics(decoderQueueSize: number = 0) {
     const wasmRamMb = this.bridge.memory.buffer.byteLength / 1048576;
     const frameSizeMb = (this.videoWidth * this.videoHeight * 4) / 1048576;
     const decoderOverheadMb = 30 + (decoderQueueSize * frameSizeMb);
 
-    let clonedFramesCount = 0;
-    if (this.detector.lastProcessedFrame) clonedFramesCount++;
-    const retainedFramesMb = clonedFramesCount * frameSizeMb;
-
+    const retainedFramesMb = this.detector.lastProcessedFrame ? frameSizeMb : 0;
     const compareCanvasMb = (CMP_W * CMP_H * 4) / 1048576;
     const exportDims = this.renderer.getExportCanvasDimensions();
     const exportCanvasMb = exportDims

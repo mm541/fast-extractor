@@ -37,7 +37,7 @@ export interface AudioManifest {
   total_bytes: number;
   /** Milliseconds of pre-roll needed before a seek target for clean playback */
   pre_roll_ms: number;
-  /** Base64-encoded initialization headers required to prime the decoder. (Ogg Page 0/1 for Opus/Vorbis) */
+  /** Base64-encoded raw initialization header packets required to prime the decoder (OpusHead/OpusTags or Vorbis headers; not framed OGG pages). */
   init_segments?: string[];
   /** Per-second byte offset index. byte_index[N] = byte offset at second N. */
   byte_index: number[];
@@ -150,12 +150,6 @@ export interface FastExtractorOptions {
   sensitivity?: number;
   /** Minimum seconds between slides. Default: 3 */
   minSlideDuration?: number;
-  /**
-   * If true (sequential mode only), waits for transitions/animations to settle
-   * before capturing a frame to avoid blurry mid-transition slides.
-   * @default true
-   */
-  useDeferredEmit?: boolean;
   /** 64-bit bitmask: bit (row*8 + col) = 1 skips that 8×8 grid block. Default: 0n (no masking). */
   ignoreMask?: bigint;
 
@@ -215,8 +209,6 @@ export interface SlideExtractorOptions {
   minSlideDuration: number;
   /** 64-bit bitmask: bit (row*8+col)=1 skips that 8×8 grid block */
   ignoreMask: bigint;
-  /** Wait for transitions to settle before emitting (sequential mode only) */
-  useDeferredEmit: boolean;
 
   /** Encoded image quality (0.01 - 1.0). Default: 0.8 */
   imageQuality?: number;
@@ -250,7 +242,6 @@ export const DEFAULT_OPTIONS: SlideExtractorOptions = {
   sensitivity: 50,
   minSlideDuration: 3,
   ignoreMask: 0n,
-  useDeferredEmit: true,
   onProgress: () => {},
   onSlide: () => {},
 };
@@ -261,7 +252,10 @@ export interface WasmModule {
   shift_current_to_prev: () => void;
   copy_rgba_to_gray: () => void;
   commit_baseline: () => void;
-  compare_baseline_current: (mask: bigint) => number;
-  compare_prev_current: (mask: bigint) => number;
+  compare_baseline_current: (mask: bigint, useAutoMask: boolean) => number;
+  compare_prev_motion: (mask: bigint) => number;
+  get_last_prev_rel_unmasked: () => number;
+  update_motion_mask: (mask: bigint) => void;
+  compare_prev_zl1: (mask: bigint) => number;
   memory: WebAssembly.Memory;
 }

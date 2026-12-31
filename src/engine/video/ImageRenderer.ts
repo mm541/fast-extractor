@@ -30,10 +30,12 @@ export class ImageRenderer {
 
   private lastEmitPromise: Promise<void> = Promise.resolve();
   private pendingEncodesCount = 0;
+  private destroyed = false;
 
-  // Video dimensions — set via setVideoDimensions() during configure()
+  // Video dimensions & clockwise display rotation (0, 90, 180, 270)
   private videoWidth = 1920;
   private videoHeight = 1080;
+  private rotationDeg = 0;
 
   constructor(options: SlideExtractorOptions, metrics: ExtractionMetrics) {
     this.options = options;
@@ -45,6 +47,10 @@ export class ImageRenderer {
     this.videoHeight = h;
   }
 
+  setRotation(cwDeg: number) {
+    this.rotationDeg = cwDeg === 90 || cwDeg === 180 || cwDeg === 270 ? cwDeg : 0;
+  }
+
   /** Update the metrics reference (called on configure reset). */
   setMetrics(metrics: ExtractionMetrics) {
     this.metrics = metrics;
@@ -52,6 +58,7 @@ export class ImageRenderer {
 
   /** Reset the encode chain (called on configure reset). */
   resetEmitChain() {
+    this.destroyed = false;
     this.lastEmitPromise = Promise.resolve();
     this.pendingEncodesCount = 0;
   }
@@ -77,14 +84,29 @@ export class ImageRenderer {
     return { width: this.exportCanvas.width, height: this.exportCanvas.height };
   }
 
+  /** Release canvas references to free GPU/CPU memory immediately. */
+  destroy() {
+    this.destroyed = true;
+    this.exportCanvas = null;
+    this.exportCtx = null;
+    this.blobCanvas = null;
+    this.blobCtx = null;
+  }
+
   // ─── Internal ───
 
   private captureExportBitmap(frame: VideoFrame): ImageBitmap {
     const sourceW = frame.displayWidth || frame.codedWidth || this.videoWidth;
     const sourceH = frame.displayHeight || frame.codedHeight || this.videoHeight;
-    const targetW = this.options.exportResolution || sourceW;
-    const targetH = Math.round(targetW * (sourceH / sourceW)) || sourceH;
-    
+    const swapAxes = this.rotationDeg === 90 || this.rotationDeg === 270;
+    const effSourceW = swapAxes ? sourceH : sourceW;
+    const effSourceH = swapAxes ? sourceW : sourceH;
+
+    // Never upscale smaller sources beyond their native width.
+    const maxW = this.options.exportResolution;
+    const targetW = maxW && maxW > 0 ? Math.min(maxW, effSourceW) : effSourceW;
+    const targetH = Math.round(targetW * (effSourceH / effSourceW)) || effSourceH;
+
     if (!this.exportCanvas) {
       this.exportCanvas = new OffscreenCanvas(targetW, targetH);
       this.exportCtx = this.exportCanvas.getContext('2d')!;
@@ -92,17 +114,45 @@ export class ImageRenderer {
       this.exportCanvas.width = targetW;
       this.exportCanvas.height = targetH;
     }
-    
-    this.exportCtx!.drawImage(frame, 0, 0, targetW, targetH);
-    return this.exportCanvas!.transferToImageBitmap();
+
+    const ctx = this.exportCtx!;
+    if (this.rotationDeg === 0) {
+      ctx.drawImage(frame, 0, 0, targetW, targetH);
+    } else {
+      ctx.save();
+      if (this.rotationDeg === 90) {
+        ctx.translate(targetW, 0);
+        ctx.rotate(Math.PI / 2);
+        ctx.drawImage(frame, 0, 0, targetH, targetW);
+      } else if (this.rotationDeg === 180) {
+        ctx.translate(targetW, targetH);
+        ctx.rotate(Math.PI);
+        ctx.drawImage(frame, 0, 0, targetW, targetH);
+      } else {
+        ctx.translate(0, targetH);
+        ctx.rotate(-Math.PI / 2);
+        ctx.drawImage(frame, 0, 0, targetH, targetW);
+      }
+      ctx.restore();
+    }
+    return this.exportCanvas.transferToImageBitmap();
   }
 
   private emitBitmap(bitmap: ImageBitmap, timestamp: number) {
+    if (this.destroyed) {
+      bitmap.close();
+      return;
+    }
     // Chain encodes sequentially to prevent concurrent access to the shared
     // OffscreenCanvas, ensuring strict timestamp ordering and preventing
     // OOM spikes from massive concurrent convertToBlob calls.
     this.pendingEncodesCount++;
     this.lastEmitPromise = this.lastEmitPromise.then(async () => {
+      if (this.destroyed) {
+        bitmap.close();
+        this.pendingEncodesCount--;
+        return;
+      }
       try {
         const blob = await this.renderBitmapToBlob(bitmap);
         await this.options.onSlide(blob, timestamp);
@@ -116,18 +166,22 @@ export class ImageRenderer {
   }
 
   private async renderBitmapToBlob(bitmap: ImageBitmap): Promise<Blob> {
-    const w = bitmap.width, h = bitmap.height;
-    if (!this.blobCanvas || this.blobCanvas.width !== w || this.blobCanvas.height !== h) {
-      this.blobCanvas = new OffscreenCanvas(w, h);
-      this.blobCtx = this.blobCanvas.getContext('2d')!;
+    try {
+      const w = bitmap.width;
+      const h = bitmap.height;
+      if (!this.blobCanvas || this.blobCanvas.width !== w || this.blobCanvas.height !== h) {
+        this.blobCanvas = new OffscreenCanvas(w, h);
+        this.blobCtx = this.blobCanvas.getContext('2d')!;
+      }
+      this.blobCtx!.drawImage(bitmap, 0, 0);
+    } finally {
+      // Draw is synchronous — always close bitmap immediately even if resize/draw throws.
+      bitmap.close();
     }
-    this.blobCtx!.drawImage(bitmap, 0, 0);
-    // Draw is synchronous, we can safely close the bitmap immediately freeing GPU RAM.
-    bitmap.close();
     const fmt = this.options.imageFormat === 'webp' ? 'image/webp' : 'image/jpeg';
-    return this.blobCanvas.convertToBlob({ 
-        type: fmt, 
-        quality: this.options.imageQuality ?? 0.8 
+    return this.blobCanvas.convertToBlob({
+      type: fmt,
+      quality: this.options.imageQuality ?? 0.8,
     });
   }
 }
